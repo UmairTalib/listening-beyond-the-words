@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - 2026-11-27: the gain-term summary (login-node run of 2026-11-27 at v0.1.2): `reports/pilot/gain_terms.csv`, with the SHA-256 that its run recorded. It summarises what the 30 kept training runs logged per epoch (10 each of B0, B1 and CPG), as fixed in `docs/pilot_diagnostics.md` (section "Gain-term summary"); no rule reads it.
+- 2026-11-28: the results of the pooled-encoder probe and the power simulation (CPU jobs 12633359 and 12633360 of 2026-11-27 at v0.1.2): `reports/pilot/probe.csv`, `reports/pilot/power.csv` and `reports/pilot/power_fit.csv`, each with the SHA-256 that its job recorded, and a dated result under each of the three steps in `docs/pilot_diagnostics.md`. The power simulation's resample check did not pass, so its tables use 10,000 resamples, as the page fixes. No rule reads these numbers; the pilot's outcome and decision stand. The README's Status says that the diagnostics have run.
 
 ## [0.1.2] - 2026-11-27
 

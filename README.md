@@ -8,7 +8,7 @@ Author: Umair Talib · Supervisor: Ugonna Oleh
 
 [![CI](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml)
 
-> **Status (November 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The pilot's diagnostics and report come next, then the main study.
+> **Status (November 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The three diagnostics fixed in advance in [docs/pilot_diagnostics.md](docs/pilot_diagnostics.md) have run: a summary of the gain term, a probe of the frozen audio encoder, and the main study's power simulated with the pilot's numbers. Their results are on that page and in [`reports/pilot/`](reports/pilot/). The pilot report comes next, then the main study.
 
 ---
 
