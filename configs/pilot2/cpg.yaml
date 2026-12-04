@@ -1,0 +1,8 @@
+# Arm CPG of the second pilot: the three views with the gain term, as in the first pilot
+# (configs/pilot/cpg.yaml), with the stopping point of this folder's train.yaml; see
+# docs/pilot_followup.md, section "The second pilot".
+
+extends: train.yaml # the shared settings (engineering conventions, section 5)
+arm: cpg # pilot protocol, design "Arms"
+views: [x1, x0, x2] # x1 first, whose bag mean the gain reads, then x0, then x2
+lambda_g: 1.0 # λG = 1, ramped up over the first 20% of steps (train.yaml, gain.ramp_share)

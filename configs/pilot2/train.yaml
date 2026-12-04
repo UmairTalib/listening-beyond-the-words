@@ -1,0 +1,93 @@
+# Shared training settings of the second pilot; see docs/pilot_followup.md, section "The
+# second pilot". Fixed on 2026-12-04, after the first pilot's results and before any run of
+# the second. Every block but the last holds the first pilot's values, key for key
+# (configs/pilot/train.yaml, which stays as that pilot froze it; a test compares the two
+# files). The last block, validation, is the one addition. The arm files b0.yaml and
+# cpg.yaml extend this file (engineering conventions, section 5). The data are the first
+# pilot's pinned ones: configs/pilot/data.yaml and configs/pilot/models.yaml.
+
+model: voxtral # as the pilot: the pin of this name in configs/pilot/models.yaml
+prompt: "Based on this speech, does the speaker have elevated depressive symptoms? Answer Yes or No." # as the pilot: the code's voxtral.PROMPT
+seeds: # as the pilot: a round's seed serves its partitions and its training, so the folds, bags and start weights are the pilot's
+  round_1: 101
+  round_2: 102
+epochs: 3 # as the pilot; the weights are saved after each one (validation.checkpoints), and the 4-epoch rule is not read again
+lora: # as the pilot (pilot protocol, fixed settings "LoRA")
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  bias: none
+  init_lora_weights: true
+  use_rslora: false
+  use_dora: false
+  trained_adapter: multi_modal_projector
+  targets: 'model\.language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+optimiser: # as the pilot (pilot protocol, fixed settings "Optimiser"); T, the warm-up and the cosine follow the participants who train
+  learning_rate: 1.0e-4
+  adapter_learning_rate: 2.0e-5
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  amsgrad: false
+  foreach: true
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  warmup_share: 0.05
+precision: # as the pilot, with the repeatability mode that its timing run set
+  autocast: fp16
+  masters: fp32
+  scaler:
+    init_scale: 65536.0
+    growth_factor: 2.0
+    backoff_factor: 0.5
+    growth_interval_steps: 2000
+  checkpointing: every_layer
+  deterministic: strict
+  strict_max_extra_time_share: 0.1
+sampler: # as the pilot (pilot protocol, section "Training", bullet "Bags and epochs"), on the participants who train
+  positive_bags: 2
+  negative_bags: 2
+  epoch_end: a_class_runs_out
+  draw: least_trained_first
+  bag_choice: lowest_trained_share_first
+  step_order: shuffled
+loss: # as the pilot: CE(x0) + 0.25 CE(x1) + 0.5 CE(x2) + λG · gain term
+  x1_weight: 0.25
+  x2_weight: 0.5
+gain: # as the pilot (pilot protocol, fixed settings "Gain term"); m stays 0.3, and the gain-alive rule is not read again
+  margin: 0.3
+  softness: 0.1
+  ramp_share: 0.2
+  momentum: 0.9
+  start_steps: 8
+  floor_share: 0.25
+  floor_logit: 0.1
+rules: # as the pilot; here only check F1 and check F2's bounds are read: no rule changes a setting in the second pilot, and check F5 stands as the pilot read it
+  f1_min_scale: 1.0
+  alive:
+    epochs: [2, 3]
+    min_share: 0.2
+    max_share: 0.8
+    margin_if_below: 0.5
+    margin_if_above: 0.1
+  falling:
+    loss: ce_part
+    min_drop_share: 0.05
+    min_standard_errors: 2.0
+    epochs_if_falling: 4
+  f5_max_hours: 4.0
+scoring: # as the pilot: every segment, one clip per call, by the zero-shot job's scoring code; here once per saved epoch
+  views: [x0, rev]
+  format: fp16
+timing: # as the pilot; the second pilot has no timing run
+  steps_per_mode: 10
+  first_steps_left_out: 1
+  stand_in_start:
+    mu_logit: 0.0
+    sigma_logit: 1.0
+validation: # pilot follow-up checks, section "The second pilot", bullets "Who trains" and "Stopping point": the one addition
+  share: 0.15 # of each group of label and gender among a fold-run's training participants, rounded to the nearest whole number, halves up; they never train
+  stream: validation # the draw: runinfo.item_seed(<round seed>, "validation", <fold>), the same for every arm
+  checkpoints: epoch_end # the trained weights are saved at the end of every epoch
+  view: x0 # each saved model scores the held-out participants on this view ...
+  measure: auroc # ... and the run keeps the test scores of the epoch with the highest AUROC of their participant scores
+  tie: earlier_epoch # of epochs with the same AUROC, the earliest

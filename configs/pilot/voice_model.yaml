@@ -1,0 +1,48 @@
+# Settings of the voice model; see docs/pilot_followup.md, section "The voice model". Fixed on
+# 2026-12-04, before any number of it exists. The job also reads the pinned x0 clips, word
+# times, DAIC-WOZ transcripts with the cut settings, labels and partitions (data.yaml). The
+# opensmile settings of the 88 measures stay in data.yaml (word_check.voice), as the probe
+# and the voice checks of x1 use them; the affect model is pinned in models_followup.yaml.
+
+view: x0 # bullet "Inputs": every measure of the audio is taken on the pinned x0 clips
+partition_rounds: [1, 2] # bullet "Folds and numbers": the 10 fold-runs of both rounds
+egemaps: # bullet "88 eGeMAPS measures"
+  rules: probe # exactly the probe's measures (pilot diagnostics, section "Pooled-encoder probe"): opensmile 2.6.0 with eGeMAPSv02 on the copy at an RMS of 0.05, each part on its own
+  statistics: [mean] # per participant, over their segments
+affect: # bullet "6 affect measures"
+  model: affect # the pin of this name in configs/pilot/models_followup.yaml
+  ratings: [arousal, dominance, valence] # in the model's order
+  unit: clip # each stored x0 clip whole, one clip per call, after the model's own normalisation
+  statistics: [mean, sd] # per participant, over their clips; the population SD
+  silence_check: # before any clip is read: the model's ratings of silence, as its model card gives them
+    seconds: 1.0 # of zeros at 16 kHz
+    ratings: [0.5460754, 0.6062266, 0.40431657] # arousal, dominance and valence, as published
+    tolerance: 1.0e-3 # each rating within it, or the job stops
+timing: # bullet "25 timing measures": five measures, each summarised by five statistics
+  words: 40 # speech rate: these words over the summed span of the parts (the probe's target)
+  in_clips: [speech_rate, pause_ratio, pause_length] # from the pinned word times: 15 numbers
+  outside_clips: [reply_delay, own_gap] # from the DAIC-WOZ turn times: 10 numbers
+  pause_min_ms: 250 # a pause is a gap of at least 250 ms between two consecutive words of one part
+  statistics: [mean, sd, p10, p50, p90] # the population SD; NumPy's linear percentiles
+level: # bullet "Rows": the recorded level, for one sensitivity row only
+  statistics: [mean, sd] # of the segments' stored level in dBFS, as the probe measures loudness
+classifier: # bullet "Model": the fixed classifier of Perez-Toro et al. 2026; nothing is tuned
+  drop: zero_variance # numbers that do not vary over the training participants are dropped
+  standardise: training # z-scores with the training participants' means and standard deviations
+  penalty: l2 # logistic regression with an L2 penalty ...
+  c: 0.5 # ... of inverse strength C = 0.5 ...
+  class_weight: balanced # ... and class-balanced weights
+  max_iter: 5000 # the solver's iteration limit, as for the project's other classifiers; a fit that does not converge within it stops the job
+rows: # bullet "Rows": the models of the table, in this order
+  read: [all_119, in_clips_109] # the two rows that the reading reads: all 119 measures, and the 109 that the clips hold
+  groups: [egemaps_88, affect_6, timing_25, timing_in_clips_15, timing_outside_10, affect_timing_31] # each group alone, the timing numbers in and outside the clips, and affect with timing, the paper's middle row
+  control: [gender] # gender alone
+  sensitivity: [all_119_with_level] # all 119 with the recorded level
+differences: [[all_119, gender], [in_clips_109, gender], [all_119, in_clips_109], [all_119_with_level, all_119]] # bullet "Rows": first minus second, on the same draws
+reading: # bullet "Reading": bands on the mean AUROC over the 10 fold-runs of each row of rows.read, compared unrounded
+  as_reported_at_least: 0.68 # "as reported" from here: the lower end of the paper's 95% interval
+  not_seen_below: 0.6 # "not seen" below this: check F3's bound for a model that has learned
+bootstrap: # bullet "Intervals": the pilot analysis's rule (section "Intervals"), the fitted models fixed
+  resamples: 10000 # as the pilot analysis's draws (pilot protocol, fixed settings "Intervals")
+  seed: 112 # the draws' own stream: runinfo.item_seed(112, "voice_model", "bootstrap"); a seed no other step uses
+  levels: [0.8, 0.95] # NumPy's linear percentiles, as in the pilot analysis

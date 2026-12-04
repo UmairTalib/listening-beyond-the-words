@@ -23,8 +23,8 @@ This file says how the repository is organised and how work moves from the Mac t
 .github/                     CI workflow and pull request template
 configs/<study>/             settings and pins: data.yaml (data, cut, clip versions, file
                              hashes) and models.yaml (model revisions)
-docs/                        pilot protocol, pilot analysis, pilot diagnostics, these
-                             conventions and the glossary
+docs/                        pilot protocol, pilot analysis, pilot diagnostics, pilot
+                             follow-up checks, these conventions and the glossary
 reports/<study>/             aggregate results only: tables and figures (from the first results)
 scripts/                     one Python script per pipeline step, and shell scripts for OMNI
                              (download, unpack, environment)
@@ -203,8 +203,8 @@ Code reaches OMNI only through git: commit and push on the Mac, then `git pull` 
 | Maths symbols | the method's symbol, in ASCII | `z0_hat` for ẑ0, `gain` for G_b |
 | Tensor dimensions | single capitals, inside a function | `B, T, D = h.shape` |
 | Clip versions | `x0` original, `x1` re-voiced, `x2` muffled, `rev` reversed | `views/x1/` |
-| Studies | `pilot`, later `main` | `configs/pilot/` |
-| Arms | `zeroshot`, `b0`, `b1`, `cpg` | `configs/pilot/cpg.yaml` |
+| Studies | `pilot`, `pilot2` (the second pilot of the follow-up checks), later `main` | `configs/pilot/` |
+| Arms | `zeroshot`, `b0`, `b1`, `cpg`, and `cpg_noref` of the follow-up checks | `configs/pilot/cpg.yaml` |
 | Participants and segments | `pid` (int); segment `{pid}_{index:03d}` | `303_007` |
 | Runs | `{study}-{arm}-r{round}-f{fold}-{YYYYmmdd-HHMMSS}` | `pilot-cpg-r1-f3-20261201-142233` |
 | Files and folders | snake_case | `unpack_edaic_pilot.sh` |
@@ -256,6 +256,29 @@ configs/pilot/power.yaml      the main study's power (docs/pilot_diagnostics.md)
                               input tables' SHA-256, views, the main study, the Green
                               call, the simulation, the sensitivity rows and the two
                               checks that come first
+```
+
+The configs of the pilot's follow-up checks ([`pilot_followup.md`](pilot_followup.md)), fixed on 2026-12-04; the files above stay as the pilot froze them, and a test pins their SHA-256:
+
+```text
+configs/pilot/voice_model.yaml      the voice model: its measures (the 88 eGeMAPS measures,
+                                    the affect model's ratings, the timing measures), the
+                                    fixed classifier, the rows and differences of its
+                                    table, the reading's bands and the bootstrap
+configs/pilot/models_followup.yaml  the pinned revision of the affect model, in a file of
+                                    its own, so that models.yaml stays as it is
+configs/pilot/cpg_noref.yaml        extends train.yaml: CPG without the reference in its gain
+configs/pilot/noref.yaml            the analysis of cpg_noref: the pilot's arms beside it,
+                                    the differences, the bootstrap, the reading's bound and,
+                                    after its runs, their pins
+configs/pilot2/train.yaml           the second pilot's shared training settings: the
+                                    pilot's, value for value, and the block validation
+                                    (the held-out share, its stream, the saved epochs and
+                                    how the stopping point is chosen)
+configs/pilot2/b0.yaml, cpg.yaml    extend that train.yaml: the pilot's B0 and CPG
+configs/pilot2/evaluate.yaml        the second pilot's analysis: arms, differences,
+                                    bootstrap, F3's bound, the pilot's rule, the epochs
+                                    that are also reported and, after its runs, their pins
 ```
 
 ## 6. Paths and the workspace
@@ -476,7 +499,7 @@ A change is done when one commit holds all of these:
 | Tag | Marks |
 | --- | --- |
 | `v0.1.0` | Pilot settings frozen, after the training logs of the first CPG run of round 1, fold 1 (section 8). Every later run uses the newest `0.1.x` tag. |
-| `v0.1.x` | The analysis code with its rules and the pins of the kept runs, released once training ends; the code of the pilot's diagnostics with their rules ([`pilot_diagnostics.md`](pilot_diagnostics.md)); fixes that change no method setting, for example in the analysis code; and a pre-set fallback used after the freeze (section 8) |
+| `v0.1.x` | The analysis code with its rules and the pins of the kept runs, released once training ends; the code of the pilot's diagnostics with their rules ([`pilot_diagnostics.md`](pilot_diagnostics.md)) and of its follow-up checks with theirs ([`pilot_followup.md`](pilot_followup.md)); fixes that change no method setting, for example in the analysis code; and a pre-set fallback used after the freeze (section 8) |
 | `v0.2.0` | Pilot report: aggregate results and the go / no-go decision |
 | `v0.3.0` and later | Main study: registration, frozen main runs, external test |
 | `v1.0.0` | The code and aggregate results of the submitted thesis |

@@ -1,0 +1,15 @@
+# The model snapshot of the pilot's follow-up checks, pinned to a Hugging Face commit; see
+# docs/pilot_followup.md, section "The voice model", bullet "6 affect measures". It has a
+# file of its own, so that configs/pilot/models.yaml, which every pilot run recorded, stays
+# as it is. Fetch it once on an OMNI login node (jobs never download):
+#   "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/fetch_models.py configs/pilot/models_followup.yaml
+# The job then loads it offline from $LBW_WORKSPACE/hf.
+
+# Rates arousal, dominance and valence of speech (Wagner et al. 2023): the affect model that
+# Perez-Toro et al. 2026 name. Its licence, CC BY-NC-SA 4.0, allows research use only.
+affect:
+  repo_id: audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim
+  revision: "6eba34a2485ea31cb03600241787c3a5edab8626"
+  # The same weights as model.safetensors, in PyTorch's older format.
+  ignore:
+    - pytorch_model.bin

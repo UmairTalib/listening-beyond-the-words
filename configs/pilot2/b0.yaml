@@ -1,0 +1,7 @@
+# Arm B0 of the second pilot: standard LoRA fine-tuning on the original clips, as in the
+# first pilot (configs/pilot/b0.yaml), with the stopping point of this folder's train.yaml;
+# see docs/pilot_followup.md, section "The second pilot".
+
+extends: train.yaml # the shared settings (engineering conventions, section 5)
+arm: b0 # pilot protocol, design "Arms"
+views: [x0] # CE(x0) only; no gain term, so no lambda_g
