@@ -12,6 +12,10 @@ from them; it changes nothing in Voxtral. This module holds:
   the rules of the voice checks, with one ``voicecheck.part_measures`` call per part on the
   copy at x1's level; speech rate and pause ratio from the word times
   (``timing_targets``); and the loudness of the stored samples (``loudness``);
+- the readers of its pinned inputs: each segment's word times part by part
+  (``part_words``), the check of the word times against x0's clips (``check_words``), a
+  manifest row's part bounds (``bounds_of``) and a participant's mean over their segments
+  (``participant_means``), and the settings of the voice measures (``target_settings``);
 - the probes, each standardised on its own training rows: ridge regressions of the
   targets (``fit_ridge``) and logistic regressions of the label (``fit_logistic``), with
   the penalty chosen by inner cross-validation (``inner_choice``) inside each outer
@@ -49,6 +53,7 @@ from listening_beyond_words.views import PCM16_SCALE
 from listening_beyond_words.voicecheck import (
     FUNCTIONAL_NAMES,
     PITCH_VARIABILITY,
+    PITCH_WINDOW_SAMPLES,
     Extractor,
     level_copy,
     part_measures,
@@ -409,6 +414,45 @@ class TargetSettings(NamedTuple):
     min_samples: int
 
 
+def target_settings(config: Mapping[str, Any], words: int) -> TargetSettings:
+    """Read the settings of the voice measures that the targets share with the voice checks.
+
+    Args:
+        config: The data config (``data.yaml``), with ``word_check.voice.level_rms``,
+            ``word_check.voice.min_part_samples`` and ``views.peak_limit``.
+        words: The words of each segment.
+
+    Returns:
+        How the targets of a segment are measured.
+
+    Raises:
+        StepError: If a setting is missing, of the wrong type or out of range.
+    """
+    try:
+        voice = config["word_check"]["voice"]
+        level_rms, min_samples = voice["level_rms"], voice["min_part_samples"]
+        peak_limit = config["views"]["peak_limit"]
+    except (KeyError, TypeError):
+        raise StepError(
+            "data.yaml holds no word_check.voice.level_rms, word_check.voice.min_part_samples"
+            " or views.peak_limit, which the targets read"
+        ) from None
+    if (
+        not isinstance(level_rms, float)
+        or not 0.0 < level_rms < 1.0
+        or not isinstance(peak_limit, float)
+        or not 0.0 < peak_limit < 1.0
+        or isinstance(min_samples, bool)
+        or not isinstance(min_samples, int)
+        or min_samples < PITCH_WINDOW_SAMPLES
+    ):
+        raise StepError(
+            "data.yaml: word_check.voice.level_rms and views.peak_limit must lie between 0 and"
+            f" 1, and word_check.voice.min_part_samples must be at least {PITCH_WINDOW_SAMPLES}"
+        )
+    return TargetSettings(words, level_rms, peak_limit, min_samples)
+
+
 class SegmentTargets(NamedTuple):
     """One segment's targets, measured on x0, and what was left out of them.
 
@@ -503,6 +547,136 @@ def segment_targets(
         LOUDNESS: loudness(samples, starts, ends),
     }
     return SegmentTargets(values, measures, short, unmeasured, timing.overlaps)
+
+
+# The pinned inputs --------------------------------------------------------------------------
+
+
+def part_words(
+    words: pd.DataFrame, parts: pd.DataFrame
+) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+    """Return each segment's word times, part by part in clip order.
+
+    The parts name their words by line and index (``segments.segment_parts``); the word
+    times come from the words table of the pinned segments run (``clips.load_cut_words``).
+    The voice model of the pilot's follow-up checks reads them in the same way.
+
+    Args:
+        words: One row per aligned word, with the columns ``session``, ``line``,
+            ``word_index``, ``start`` and ``end``.
+        parts: One row per part (``segments.PART_COLUMNS``).
+
+    Returns:
+        For each segment, its parts in clip order, each as its words' start and end times
+        in seconds, in time order (as ``timing_targets`` takes them).
+
+    Raises:
+        StepError: If the word times hold a word twice or lack a word of a part.
+    """
+    keys = ["session", "line", "word_index"]
+    table = words.loc[:, [*keys, "start", "end"]].astype(
+        {"session": np.int64, "line": np.int64, "word_index": np.int64}
+    )
+    indexed = table.set_index(keys)
+    if indexed.index.has_duplicates:
+        raise StepError("the pinned word times hold a word twice (session, line and index)")
+    sizes = parts["n_words"].to_numpy(dtype=np.int64)
+    within = np.arange(int(sizes.sum())) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+    wanted = pd.MultiIndex.from_arrays(
+        [
+            np.repeat(parts["session"].to_numpy(dtype=np.int64), sizes),
+            np.repeat(parts["line"].to_numpy(dtype=np.int64), sizes),
+            np.repeat(parts["first"].to_numpy(dtype=np.int64), sizes) + within,
+        ],
+        names=keys,
+    )
+    times = indexed.reindex(wanted)
+    if times.isna().to_numpy().any():
+        raise StepError("the pinned word times lack a word of a segment's part")
+    expanded = pd.DataFrame(
+        {
+            "segment": np.repeat(parts["segment"].astype(str).to_numpy(), sizes),
+            "position": np.repeat(parts["position"].to_numpy(dtype=np.int64), sizes),
+            "index": wanted.get_level_values("word_index").to_numpy(dtype=np.int64),
+            "start": times["start"].to_numpy(dtype=np.float64),
+            "end": times["end"].to_numpy(dtype=np.float64),
+        }
+    ).sort_values(["segment", "position", "start", "index"], kind="stable")
+    found: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for (segment, _), part in expanded.groupby(["segment", "position"], sort=True):
+        found.setdefault(str(segment), []).append(
+            (part["start"].to_numpy(dtype=np.float64), part["end"].to_numpy(dtype=np.float64))
+        )
+    return found
+
+
+def bounds_of(row: Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return a manifest row's part bounds, as whole numbers.
+
+    Args:
+        row: One row of a view's or a cache's manifest, with ``part_starts`` and
+            ``part_ends``; its fields are read by name.
+
+    Returns:
+        The first sample of each part, and the sample just after each part.
+    """
+    starts = tuple(int(value) for value in row.part_starts)
+    return starts, tuple(int(value) for value in row.part_ends)
+
+
+def check_words(
+    parts: pd.DataFrame, rows: Mapping[str, Any], segments: Sequence[str], words: int
+) -> None:
+    """Stop unless the word times give every segment of x0's clips, its parts and its words.
+
+    Args:
+        parts: One row per part, from the pinned word times (``segments.segment_parts``).
+        rows: The manifest rows of x0's clips, by segment.
+        segments: The segments of x0's clips.
+        words: The words of each segment.
+
+    Raises:
+        StepError: If a segment lies in only one of the two, has another number of parts
+            in them, does not hold ``words`` words, or belongs to another participant. It
+            gives counts only.
+    """
+    counted = parts.groupby("segment")["n_words"].agg(["size", "sum"])
+    counted.index = counted.index.astype(str)
+    sizes = {str(segment): int(size) for segment, size in counted["size"].items()}
+    owner = parts.drop_duplicates("segment").set_index("segment")["session"]
+    owner.index = owner.index.astype(str)
+    shared = [segment for segment in segments if segment in sizes]
+    differ = len(set(sizes) ^ set(segments))
+    wrong_parts = sum(sizes[segment] != len(rows[segment].part_starts) for segment in shared)
+    wrong_words = int((counted["sum"] != words).sum())
+    wrong_owner = sum(int(owner[segment]) != int(rows[segment].session) for segment in shared)
+    if differ or wrong_parts or wrong_words or wrong_owner:
+        raise StepError(
+            f"the pinned word times do not give the clips of {TARGET_VIEW}: {differ} segments"
+            f" in only one of them, {wrong_parts} with another number of parts,"
+            f" {wrong_words} without {words} words and {wrong_owner} of another participant"
+        )
+
+
+def participant_means(matrix: np.ndarray, owners: np.ndarray, count: int) -> np.ndarray:
+    """Return each participant's mean over their segments, NaN skipped.
+
+    Args:
+        matrix: One row per segment, NaN where it has no value, shape (n, p).
+        owners: Each segment's participant, as a place from 0 to ``count`` − 1, shape (n,).
+        count: The number of participants.
+
+    Returns:
+        One row per participant, shape (count, p); NaN where none of a participant's
+        segments has a value.
+
+    Raises:
+        StepError: If a participant has no segment.
+    """
+    means = pd.DataFrame(matrix).groupby(owners, sort=True).mean()
+    if list(means.index) != list(range(count)):
+        raise StepError("a labelled participant has no segment to average")
+    return means.to_numpy(dtype=np.float64)
 
 
 # Fits --------------------------------------------------------------------------------------
