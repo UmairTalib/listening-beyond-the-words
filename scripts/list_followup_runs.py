@@ -13,17 +13,18 @@ opens no score.
 
 As scripts/list_runs.py does for the pilot: a run counts if its record says done, it was
 not started with --allow-dirty, it passed check F1, it used the pinned labels and
-partitions, it came from the newest v0.1.x tag of its clone (evaluation.kept_run), it is
-a run of the check's study and its round and fold are one of the check's 10 fold-runs. If
-two runs that count share a fold-run, the one from the newer release counts, as a rerun
-after a code fault replaces the first run (pilot follow-up checks, section "Order", point
-4); of two from one release the earlier one counts (evaluation.run_order); the others are
-reported (followup.rival_order orders them as the analysis jobs do). A fold-run is not
-pinned at all if one of its runs that count cannot be ordered or lists no scores.parquet
-with its SHA-256: which run counts, or its pin, cannot be told, and the analysis job would
-refuse the pin. Each kept run is pinned by its folder, the SHA-256 of its scores.parquet as
-its run.json lists it, and the SHA-256 of its run.json; the analysis job checks both
-against the files.
+partitions, it came from the newest v0.1.x tag of its clone (evaluation.kept_run), it is a
+run of the check's study and its round and fold are one of the check's 10 fold-runs. If two
+runs that count share a fold-run, the one from the newer release counts, as a rerun after a
+code fault replaces the first run (pilot follow-up checks, section "Order", point 4); of
+two from one release the earlier one counts (evaluation.run_order); the others are reported
+(followup.rival_order orders them as the analysis jobs do). A fold-run is not pinned at all
+while a record of it cannot be read, while a run from a newer release does not count yet (a
+rerun after a code fault that failed or still runs), while its runs of the newest release
+cannot be ordered, or while the run that counts lists no scores.parquet with its SHA-256:
+the analysis job would refuse the pin. Each kept run is pinned by its folder, the SHA-256
+of its scores.parquet as its run.json lists it, and the SHA-256 of its run.json; the
+analysis job checks both against the files.
 
 It prints the block, ready to replace "runs: {}" in the settings file in the pin commit,
 then, as comments, how many fold-runs it pins of how many and every run folder that is not
@@ -37,13 +38,14 @@ import os
 import re
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from listening_beyond_words.evaluation import kept_run, run_order
-from listening_beyond_words.followup import ROUNDS, SHA256, run_release
+from listening_beyond_words.followup import ROUNDS, SHA256, newer_or_unknown, run_release
 from listening_beyond_words.partitions import N_FOLDS
 from listening_beyond_words.runinfo import Progress, StepError, record_failure
 from listening_beyond_words.settings import get_workspace
@@ -58,6 +60,17 @@ CHECKS: Mapping[str, tuple[str, tuple[str, ...], str]] = {
 USAGE = "usage: list_followup_runs.py noref|pilot2"
 
 
+@dataclass(frozen=True)
+class Found:
+    """A run folder of a fold-run: its record (None if it cannot be read), its bytes, and
+    why it does not count (None if it counts)."""
+
+    name: str
+    record: dict[str, Any] | None
+    data: bytes
+    why: str | None
+
+
 def listing(
     root: Path, study: str, arms: tuple[str, ...], config: Mapping[str, Any]
 ) -> tuple[dict[tuple[str, int, int], dict[str, str]], list[tuple[str, str]]]:
@@ -65,7 +78,7 @@ def listing(
     named = re.compile(
         rf"{study}-({'|'.join(map(re.escape, arms))})-r([0-9]+)-f([0-9]+)-[0-9]{{8}}-[0-9]{{6}}"
     )
-    counting: dict[tuple[str, int, int], list[tuple[str, dict[str, Any], bytes]]] = {}
+    found: dict[tuple[str, int, int], list[Found]] = {}
     left: list[tuple[str, str]] = []
     folder_root = root / "runs" / study
     for folder in sorted(folder_root.iterdir()) if folder_root.is_dir() else []:
@@ -81,60 +94,97 @@ def listing(
             data = (folder / "run.json").read_bytes()
             record = json.loads(data.decode("utf-8"))
         except (OSError, ValueError):
-            left.append((name, "its run.json is missing or cannot be read"))
+            data, record = b"", None
+        if not isinstance(record, dict):
+            found.setdefault(key, []).append(Found(name, None, b"", UNREADABLE))
             continue
-        if not isinstance(record, dict) or record.get("study", "pilot") != study:
+        if record.get("study", "pilot") != study:
             left.append((name, f"its run.json is not a run of the study {study}"))
             continue
         try:
             kept_run(record, name, *key, config, "")
+            why = None
         except StepError as error:
-            left.append((name, reason(error, name)))
-            continue
-        counting.setdefault(key, []).append((name, record, data))
+            why = reason(error, name)
+        found.setdefault(key, []).append(Found(name, record, data, why))
     pins: dict[tuple[str, int, int], dict[str, str]] = {}
-    for key, runs in sorted(counting.items()):
-        ordered: list[tuple[tuple[int, str, str], dict[str, str]]] = []
-        blocked: list[tuple[str, str]] = []
-        for name, record, data in runs:
-            try:
-                finished, _ = run_order(record, name)
-                order = (-run_release(record), finished, name)
-            except StepError as error:
-                blocked.append((name, reason(error, name)))
-                continue
-            scores = (record.get("outputs") or {}).get(SCORES)
-            if not isinstance(scores, str) or not SHA256.fullmatch(scores):
-                blocked.append((name, f"its run.json lists no {SCORES} with its SHA-256"))
-                continue
-            pin = {
-                "run": name,
-                "scores_sha256": scores,
-                "record_sha256": hashlib.sha256(data).hexdigest(),
-            }
-            ordered.append((order, pin))
-        if blocked:
-            left += [(name, f"{why}; so its fold-run is not pinned") for name, why in blocked]
-            left += [
-                (
-                    pin["run"],
-                    "a run of its fold-run that counts cannot be ordered or pinned, so"
-                    " its fold-run is not pinned",
-                )
-                for _, pin in ordered
-            ]
-            continue
-        ordered.sort(key=lambda item: item[0])
-        newest = ordered[0][0][0]  # minus the newest release number
-        pins[key] = ordered[0][1]
-        for order, pin in ordered[1:]:
-            why = (
-                "a later run of its fold-run"
-                if order[0] == newest
-                else "replaced by a rerun of its fold-run from a newer release"
-            )
-            left.append((pin["run"], why))
+    for key, runs in sorted(found.items()):
+        pin, notes = choose(runs)
+        if pin is not None:
+            pins[key] = pin
+        left += notes
     return pins, left
+
+
+UNREADABLE = "its run.json is missing or cannot be read"
+BLOCKED = "which run of its fold-run counts cannot be told yet, so its fold-run is not pinned"
+
+
+def choose(runs: list[Found]) -> tuple[dict[str, str] | None, list[tuple[str, str]]]:
+    """The pin of a fold-run's run that counts, as the analysis jobs choose it, and the notes.
+
+    Of the runs that count, the one from the newest release counts, and of several from
+    it the earliest (followup.rival_order, followup.other_runs); the others are reported.
+    Nothing is pinned, as the analysis job would refuse the pin, while a record cannot be
+    read, while a run from a newer release than the newest that counts, or from one that
+    cannot be told, does not count (yet), while the runs of the newest release cannot be
+    ordered, or while the run that counts lists no scores.parquet with its SHA-256.
+    """
+    counting = [run for run in runs if run.record is not None and run.why is None]
+    newest = max((run_release(run.record) for run in counting if run.record), default=None)
+    blocks: list[tuple[str, str]] = []
+    notes: list[tuple[str, str]] = []
+    for run in runs:
+        if run.record is None:
+            blocks.append((run.name, UNREADABLE))
+        elif run.why is not None:
+            if newest is not None and newer_or_unknown(run.record, newest):
+                blocks.append(
+                    (
+                        run.name,
+                        f"{run.why}; it comes from a newer release than the run that counts, or"
+                        " one that cannot be told: a rerun that does not count yet",
+                    )
+                )
+            else:
+                notes.append((run.name, run.why))
+    candidates = [run for run in counting if run.record and run_release(run.record) == newest]
+    order: dict[str, tuple[str, str]] = {}
+    if len(candidates) > 1:
+        for run in candidates:
+            try:
+                order[run.name] = run_order(run.record or {}, run.name)
+            except StepError as error:
+                blocks.append((run.name, reason(error, run.name)))
+    best = min(candidates, key=lambda run: order.get(run.name, ("", run.name)), default=None)
+    scores = ((best.record or {}).get("outputs") or {}).get(SCORES) if best else None
+    if best is not None and (not isinstance(scores, str) or not SHA256.fullmatch(scores)):
+        blocks.append((best.name, f"its run.json lists no {SCORES} with its SHA-256"))
+    if blocks:
+        blocked = {name for name, _ in blocks}
+        notes += [(name, f"{why}; so its fold-run is not pinned") for name, why in blocks]
+        notes += [(run.name, BLOCKED) for run in counting if run.name not in blocked]
+        return None, notes
+    if best is None:
+        return None, notes
+    for run in counting:
+        if run is best:
+            continue
+        same = run.record is not None and run_release(run.record) == newest
+        notes.append(
+            (
+                run.name,
+                "a later run of its fold-run"
+                if same
+                else "replaced by a rerun of its fold-run from a newer release",
+            )
+        )
+    pin = {
+        "run": best.name,
+        "scores_sha256": str(scores),
+        "record_sha256": hashlib.sha256(best.data).hexdigest(),
+    }
+    return pin, notes
 
 
 def reason(error: StepError, name: str) -> str:

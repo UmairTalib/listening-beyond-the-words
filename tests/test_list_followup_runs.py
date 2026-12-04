@@ -12,6 +12,7 @@ import io
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -122,10 +123,97 @@ def test_a_fold_run_whose_counting_run_cannot_be_told_is_not_pinned(
     assert why in line
     assert line.endswith("; so its fold-run is not pinned")
     first = noref.noref_folder(1, 1)
-    assert (
-        f"# not pinned: {first}: a run of its fold-run that counts cannot be ordered or pinned,"
-        " so its fold-run is not pinned"
-    ) in lines
+    assert f"# not pinned: {first}: {BLOCKED}" in lines
+
+
+BLOCKED = "which run of its fold-run counts cannot be told yet, so its fold-run is not pinned"
+
+
+def change(root: Path, name: str, how: Any) -> None:
+    path = root / name / "run.json"
+    record = json.loads(path.read_text("utf-8"))
+    how(record)
+    path.write_text(json.dumps(record), "utf-8")
+
+
+def r1f1_pin(text: str) -> dict[str, str] | None:
+    return yaml.safe_load(text)["runs"].get("cpg_noref", {}).get("r1", {}).get("f1")
+
+
+@pytest.mark.parametrize(
+    ("how", "note"),
+    [
+        (
+            lambda r: r.pop("finished_utc"),
+            "replaced by a rerun of its fold-run from a newer release",
+        ),
+        (
+            lambda r: r.update(outputs={}),
+            "replaced by a rerun of its fold-run from a newer release",
+        ),
+    ],
+    ids=["older run without finished_utc", "older run without scores"],
+)
+def test_only_the_run_that_counts_needs_its_scores_and_only_a_tie_of_one_release_its_time(
+    tmp_path: Path, how: Any, note: str
+) -> None:
+    workspace = noref.make_noref_workspace(tmp_path)
+    root = workspace.base.root
+    newer = noref.rival_of(workspace, "20261206-05", "2026-12-06T05:00:00+00:00", "v0.1.1")
+    first = noref.noref_folder(1, 1)
+    change(root, first, how)
+    text, ended = listed(root, workspace.base.config_path, "noref")
+    assert ended == "done", text
+    assert "10 of the 10 fold-runs pinned" in text.splitlines()[0]
+    assert r1f1_pin(text)["run"] == newer
+    assert f"# not pinned: {first}: {note}" in text.splitlines()
+
+
+def test_a_sole_run_needs_no_finished_utc_and_a_later_one_no_scores(tmp_path: Path) -> None:
+    workspace = noref.make_noref_workspace(tmp_path)
+    root = workspace.base.root
+    first = noref.noref_folder(1, 1)
+    change(root, first, lambda r: r.pop("finished_utc"))
+    text, ended = listed(root, workspace.base.config_path, "noref")
+    assert ended == "done", text
+    assert r1f1_pin(text)["run"] == first
+    second = noref.noref_folder(1, 2)
+    later = noref.noref_folder(1, 2, "20261205-09")
+    (root / later).mkdir()
+    (root / later / "scores.parquet").write_bytes((root / second / "scores.parquet").read_bytes())
+    record = workspace.record(1, 2)
+    record.update(run_id=Path(later).name, finished_utc="2026-12-05T09:00:00+00:00", outputs={})
+    (root / later / "run.json").write_text(json.dumps(record), "utf-8")
+    text, ended = listed(root, workspace.base.config_path, "noref")
+    assert yaml.safe_load(text)["runs"]["cpg_noref"]["r1"]["f2"]["run"] == second
+    assert f"# not pinned: {later}: a later run of its fold-run" in text.splitlines()
+
+
+@pytest.mark.parametrize("what", ["a newer rerun that failed", "a record that cannot be read"])
+def test_a_fold_run_waits_for_a_newer_rerun_and_for_a_record_that_cannot_be_read(
+    tmp_path: Path, what: str
+) -> None:
+    workspace = noref.make_noref_workspace(tmp_path)
+    root = workspace.base.root
+    if what == "a newer rerun that failed":
+        other = noref.rival_of(workspace, "20261206-05", "2026-12-06T05:00:00+00:00", "v0.1.1")
+        change(root, other, lambda r: r.update(status="failed"))
+        why = (
+            "did not finish: its run.json does not say done; it comes from a newer release than"
+            " the run that counts, or one that cannot be told: a rerun that does not count yet;"
+            " so its fold-run is not pinned"
+        )
+    else:
+        other = noref.rival_of(workspace, "20261205-07", "2026-12-05T07:00:00+00:00")
+        (root / other / "run.json").write_text("[1, 2", "utf-8")
+        why = "its run.json is missing or cannot be read; so its fold-run is not pinned"
+    text, ended = listed(root, workspace.base.config_path, "noref")
+    assert ended == "done", text
+    assert "9 of the 10 fold-runs pinned" in text.splitlines()[0]
+    assert r1f1_pin(text) is None
+    lines = text.splitlines()
+    assert f"# not pinned: {other}: {why}" in lines
+    assert f"# not pinned: {noref.noref_folder(1, 1)}: {BLOCKED}" in lines
 
 
 def test_a_round_or_fold_outside_the_check_is_left_out(tmp_path: Path) -> None:

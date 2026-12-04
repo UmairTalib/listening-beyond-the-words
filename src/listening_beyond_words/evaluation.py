@@ -820,11 +820,14 @@ def kept_run(
         if _as_json(_nested(record, "inputs", name)) != _as_json(current):
             raise StepError(f"{run} was made from other {name} than data.yaml pins now")
     commit = git.get("commit")
-    first = is_first_run(arm, round_number, fold)
+    # An empty first_runs_commit (the follow-up checks) lets no run take the first runs' path.
+    first = bool(first_runs_commit) and is_first_run(arm, round_number, fold)
     if first and commit == first_runs_commit:
         return f"the first runs' commit {first_runs_commit[:7]}"
     released = [str(tag) for tag in git.get("release_tags") or []]
     if not released:
+        if not first_runs_commit:
+            raise StepError(f"{run} comes from no {RELEASE_TAGS} tag")
         raise StepError(
             f"{run} comes from neither the first runs' commit {first_runs_commit[:7]} (B0's"
             f" round 1 and CPG's round 1, fold 1 only) nor a {RELEASE_TAGS} tag"

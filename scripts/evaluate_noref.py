@@ -93,6 +93,7 @@ from listening_beyond_words.followup import (
     other_runs,
     pinned_run,
     read_scores,
+    replaced_runs,
     summary_row,
 )
 from listening_beyond_words.partitions import N_FOLDS
@@ -265,6 +266,8 @@ def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
         f"pins: the pilot's 30 runs and the 10 of {NOREF_ARM} match their files and count;"
         f" {sum(map(len, later.values()))} other runs of {NOREF_ARM} reported, not read"
     )
+    for line in replaced_runs(later):
+        print(line)
     return kept
 
 

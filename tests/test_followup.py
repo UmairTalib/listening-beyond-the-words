@@ -121,6 +121,14 @@ REFUSALS = [
         "noref.yaml: bootstrap.seed must be 113, the page's",
     ),
     (
+        lambda c: c["bootstrap"].update(seed=113.0),
+        "noref.yaml: bootstrap.seed must be 113, the page's",
+    ),
+    (
+        lambda c: c["reading"].update(view="rev"),
+        "noref.yaml: reading.view must be 'x0', the page's",
+    ),
+    (
         lambda c: c["bootstrap"].update(levels=[0.9, 0.95]),
         "noref.yaml: bootstrap.levels must be [0.8, 0.95]",
     ),
@@ -255,9 +263,18 @@ PILOT2_REFUSALS = [
         f"{P2}: epochs.saved must be [1, 2, 3], the 3 epochs of every run",
     ),
     (
+        lambda c: c["epochs"].update(saved=[1.0, 2.0, 3.0]),
+        f"{P2}: epochs.saved must be [1, 2, 3], the 3 epochs of every run",
+    ),
+    (
         lambda c: c["epochs"].update(untrained=False),
         f"{P2}: epochs.untrained must be 0, the untrained model",
     ),
+    (
+        lambda c: c["epochs"].update(untrained=0.0),
+        f"{P2}: epochs.untrained must be 0, the untrained model",
+    ),
+    (lambda c: c["bootstrap"].update(seed=114.0), f"{P2}: bootstrap.seed must be 114, the page's"),
     (
         lambda c: c.update(runs={"b1": {"r1": {"f1": pin("x")}}}),
         f"{P2}: runs: 'b1' is not an arm of this check",

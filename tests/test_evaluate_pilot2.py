@@ -956,7 +956,16 @@ def test_a_later_run_is_reported_and_a_rerun_from_a_newer_release_counts_instead
     ended = run_job(workspace)
     assert ended.ended == "done", ended.out
     assert ended.info["results"]["other_runs"] == {"b0_r1f4": [{"run": later, "status": "later"}]}
-    (workspace.base.root / later / "run.json").unlink()  # it no longer counts
+    path = workspace.base.root / later / "run.json"
+    record = json.loads(path.read_text("utf-8"))
+    record["status"] = "failed"  # it no longer counts, and its release is the pinned run's
+    path.write_text(json.dumps(record), "utf-8")
+    ended = run_job(workspace, job="997")
+    assert ended.ended == "done", ended.out
+    why = "did not finish: its run.json does not say done"
+    assert ended.info["results"]["other_runs"] == {
+        "b0_r1f4": [{"run": later, "status": "does not count", "why": why}]
+    }
     newer = rival_of(workspace, ("cpg", 2, 1), "2026-12-06T09:00:00+00:00", "v0.1.1")
     message = f"but {newer} of the same fold-run counts and comes from a newer release"
     assert message in failure(run_job(workspace, job="999"))
@@ -1000,6 +1009,16 @@ def test_a_run_of_the_second_pilot_that_does_not_count_is_refused(
     change(record)
     workspace.write_record(("b0", 2, 2), record)
     assert message in failure(run_job(workspace))
+
+
+def test_no_run_of_the_second_pilot_takes_the_first_runs_path(workspace: Pilot2Workspace) -> None:
+    # The first pilot's first runs (B0's round 1, CPG's round 1, fold 1) may come from a
+    # commit without a release; no run of the second pilot may, whatever its commit says.
+    key = ("b0", 1, 3)
+    record = workspace.record(key)
+    record["git"] |= {"commit": "", "tags": [], "release_tags": []}
+    workspace.write_record(key, record)
+    assert "comes from no v0.1.* tag" in failure(run_job(workspace))
 
 
 def flip_a_label(module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:

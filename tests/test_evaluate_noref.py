@@ -553,6 +553,11 @@ def test_a_rerun_from_a_newer_release_replaces_the_first_run(workspace: NorefWor
     assert ended.ended == "done", ended.out
     first = noref_folder(1, 1)
     assert ended.info["results"]["other_runs"] == {"r1f1": [{"run": first, "status": "replaced"}]}
+    assert (
+        f"{first}: replaced by the pinned rerun of its fold-run from a newer release, after a"
+        ' code fault (pilot follow-up checks, section "Order", point 4); the result line names'
+        " the fix"
+    ) in ended.out.splitlines()
     assert ended.info["inputs"]["runs"]["cpg_noref_r1_f1"]["run"] == newer
     assert (
         ended.info["inputs"]["runs"]["cpg_noref_r1_f1"]["counts_by"]
@@ -566,15 +571,62 @@ def test_a_counting_run_that_cannot_be_ordered_refuses_the_pin(workspace: NorefW
     assert message in failure(run_job(workspace))
 
 
-def test_a_run_that_does_not_count_is_passed_over(workspace: NorefWorkspace) -> None:
-    other = rival_of(workspace, "20261205-00", "2026-12-05T01:59:00+00:00")
-    path = workspace.base.root / other / "run.json"
+def change_rival(workspace: NorefWorkspace, name: str, change: Callable[[dict], None]) -> None:
+    path = workspace.base.root / name / "run.json"
     record = json.loads(path.read_text("utf-8"))
-    record["status"] = "failed"
+    change(record)
     path.write_text(json.dumps(record), "utf-8")
+
+
+def test_a_run_of_the_same_release_that_does_not_count_is_reported_and_not_read(
+    workspace: NorefWorkspace,
+) -> None:
+    other = rival_of(workspace, "20261205-00", "2026-12-05T01:59:00+00:00")
+    change_rival(workspace, other, lambda record: record.update(status="failed"))
+    stray = workspace.base.root / noref_folder(1, 1, "notarun")
+    stray.mkdir()  # no folder of the training job: never read
     ended = run_job(workspace)
     assert ended.ended == "done", ended.out
-    assert ended.info["results"]["other_runs"] == {}
+    assert ended.info["results"]["other_runs"] == {
+        "r1f1": [
+            {
+                "run": other,
+                "status": "does not count",
+                "why": "did not finish: its run.json does not say done",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda record: record.update(status="failed"),  # a time limit, say: it runs again
+        lambda record: record.update(status="running"),
+        lambda record: record["results"]["rules"]["f1"].update(passes=False),
+        lambda record: record["git"].update(tags=["v0.1.x"], release_tags=["v0.1.x"]),
+    ],
+    ids=["failed", "running", "fails F1", "release cannot be told"],
+)
+def test_a_rerun_from_a_newer_release_that_does_not_count_yet_makes_the_fold_run_wait(
+    workspace: NorefWorkspace, change: Callable[[dict], None]
+) -> None:
+    newer = rival_of(workspace, "20261206-05", "2026-12-06T05:00:00+00:00", release="v0.1.1")
+    change_rival(workspace, newer, change)
+    message = (
+        f"but {newer} of the same fold-run comes from a newer release, or one that cannot be"
+        " told, and does not count (yet)"
+    )
+    assert message in failure(run_job(workspace))
+
+
+def test_a_record_of_the_fold_run_that_cannot_be_read_refuses_the_pin(
+    workspace: NorefWorkspace,
+) -> None:
+    other = rival_of(workspace, "20261205-00", "2026-12-05T01:59:00+00:00")
+    (workspace.base.root / other / "run.json").write_text("{not json", "utf-8")
+    message = f"the run.json of {other}, of the same fold-run, is missing or cannot be read"
+    assert message in failure(run_job(workspace))
 
 
 def test_a_run_whose_record_lists_other_scores_than_its_pin_is_refused(

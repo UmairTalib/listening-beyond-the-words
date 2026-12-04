@@ -108,6 +108,7 @@ from listening_beyond_words.followup import (
     pilot2_reading,
     pinned_run,
     read_scores,
+    replaced_runs,
     stopping_point,
     summary_row,
 )
@@ -335,6 +336,8 @@ def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
         f"pins: the second pilot's {len(kept)} runs match their files and count;"
         f" {sum(map(len, others.values()))} other runs reported, not read"
     )
+    for line in replaced_runs(others):
+        print(line)
     return kept
 
 

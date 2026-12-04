@@ -120,7 +120,7 @@ def _bootstrap(boot: Mapping[str, Any], file: str, seed: int) -> tuple[int, int,
     resamples = boot["resamples"]
     if isinstance(resamples, bool) or not isinstance(resamples, int) or resamples < 2:
         raise StepError(f"{file}: bootstrap.resamples must be a whole number of at least 2")
-    if isinstance(boot["seed"], bool) or boot["seed"] != seed:
+    if type(boot["seed"]) is not int or boot["seed"] != seed:
         raise StepError(f"{file}: bootstrap.seed must be {seed}, the page's")
     if boot["levels"] != list(LEVELS):
         raise StepError(f"{file}: bootstrap.levels must be {list(LEVELS)}")
@@ -258,8 +258,8 @@ class NorefSettings:
         boot = _block(top["bootstrap"], ("resamples", "seed", "levels"), f"{NOREF_FILE}: bootstrap")
         resamples, seed, levels = _bootstrap(boot, NOREF_FILE, NOREF_SEED)
         reading = _block(top["reading"], ("view", "visible_at_least"), f"{NOREF_FILE}: reading")
-        if reading["view"] not in VIEWS:
-            raise StepError(f"{NOREF_FILE}: reading.view must be one of {list(VIEWS)}")
+        if reading["view"] != "x0":
+            raise StepError(f"{NOREF_FILE}: reading.view must be 'x0', the page's")
         visible = _decimal(reading["visible_at_least"], f"{NOREF_FILE}: reading.visible_at_least")
         if visible != VISIBLE:
             raise StepError(f"{NOREF_FILE}: reading.visible_at_least must be 0.03, the pilot's")
@@ -691,9 +691,13 @@ class Pilot2Settings:
             raise StepError(f"{where}: the rule's bounds must be the pilot's, +0.03 and -0.04")
         epochs = _block(top["epochs"], ("saved", "untrained"), f"{where}: epochs")
         saved = epochs["saved"]
-        if saved != [1, 2, 3] or any(isinstance(epoch, bool) for epoch in saved):
+        if (
+            not isinstance(saved, list)
+            or [type(e) for e in saved] != [int] * 3
+            or saved != [1, 2, 3]
+        ):
             raise StepError(f"{where}: epochs.saved must be [1, 2, 3], the 3 epochs of every run")
-        if isinstance(epochs["untrained"], bool) or epochs["untrained"] != 0:
+        if type(epochs["untrained"]) is not int or epochs["untrained"] != 0:
             raise StepError(f"{where}: epochs.untrained must be 0, the untrained model")
         runs = followup_pins(top["runs"], file=where, study=PILOT2, arms=PILOT2_TRAINED)
         return cls(
@@ -755,11 +759,28 @@ def run_release(record: Mapping[str, Any]) -> int:
 
     A run of the follow-up checks comes from the newest ``v0.1.x`` tag of its clone
     (``evaluation.kept_run``), so this is that tag's number; 0 if the record names none.
+
+    Raises:
+        StepError: If the record holds no git state, or a tag that is no release
+            (``runinfo.release_number``): its release cannot be told.
     """
-    git = record.get("git") or {}
-    released = {str(tag) for tag in git.get("release_tags") or []}
-    at_head = released & {str(tag) for tag in git.get("tags") or []}
+    git = record.get("git")
+    if not isinstance(git, Mapping):
+        raise StepError("a run.json without its git state: its release cannot be told")
+
+    def tags(value: Any) -> set[str]:
+        return {str(tag) for tag in value} if isinstance(value, list) else set()
+
+    at_head = tags(git.get("release_tags")) & tags(git.get("tags"))
     return max((release_number(tag) for tag in at_head), default=0)
+
+
+def newer_or_unknown(record: Mapping[str, Any], release: int) -> bool:
+    """Whether a run comes from a newer release than this one, or from one that cannot be told."""
+    try:
+        return run_release(record) > release
+    except StepError:
+        return True
 
 
 def rival_order(record: Mapping[str, Any], run: str, rival: Mapping[str, Any], name: str) -> str:
@@ -780,6 +801,25 @@ def rival_order(record: Mapping[str, Any], run: str, rival: Mapping[str, Any], n
     return "earlier" if run_order(rival, name) < run_order(record, run) else "later"
 
 
+REPLACED: Final = (
+    "{run}: replaced by the pinned rerun of its fold-run from a newer release, after a code"
+    ' fault (pilot follow-up checks, section "Order", point 4); the result line names the fix'
+)
+
+
+def replaced_runs(others: Mapping[str, Sequence[Mapping[str, str]]]) -> list[str]:
+    """A line for each first run that a pinned rerun from a newer release replaces.
+
+    The jobs print them, so that such a replacement never passes silently.
+    """
+    return [
+        REPLACED.format(run=item["run"])
+        for found in others.values()
+        for item in found
+        if item["status"] == "replaced"
+    ]
+
+
 def other_runs(
     root: Path,
     run: Kept,
@@ -789,10 +829,14 @@ def other_runs(
 ) -> list[dict[str, str]]:
     """The other runs of a pinned run's fold-run that count; refuse a pin that should not be.
 
-    Only the run.json of each other folder of the fold-run is read, never a score. A run
-    that does not count (``evaluation.kept_run``) is passed over. Of one that counts,
-    ``rival_order`` says whether the pinned run still counts: a run of the same release
-    that ended earlier, or a rerun from a newer release, refuses the pin.
+    Only the run.json of each other folder of the fold-run is read, never a score. Of a
+    run that counts, ``rival_order`` says whether the pinned run still counts: a run of the
+    same release that ended earlier, or a rerun from a newer release, refuses the pin. A
+    run that does not count (``evaluation.kept_run``) is reported, unless it comes from a
+    newer release than the pinned run, or one that cannot be told: then it may be a rerun
+    after a code fault that failed or still runs, whose numbers will replace the first
+    run's (section "Order", point 4), so the pin is refused and the fold-run waits. A
+    record that cannot be read refuses the pin too: which run counts cannot be told.
 
     Args:
         root: The workspace root.
@@ -802,30 +846,50 @@ def other_runs(
         study: The study of the run, ``pilot`` or ``pilot2``: its folder of runs.
 
     Returns:
-        Each other run that counts, with ``rival_order``'s word for it: ``later`` or
-        ``replaced``.
+        Each other run of the fold-run: ``later`` or ``replaced`` (``rival_order``'s word)
+        if it counts, ``does not count`` with the reason (``why``) if not.
 
     Raises:
         StepError: If another run that counts should be pinned instead, or if it cannot be
-            ordered beside the pinned run, so that which of them counts cannot be told.
+            ordered beside the pinned run, so that which of them counts cannot be told; if
+            a record cannot be read; if a run from a newer release, or one that cannot be
+            told, does not count (yet).
     """
     arm, number, fold = run.key
     first = first_runs_commit if study == "pilot" else ""
+    own = run_release(run.record)
     found: list[dict[str, str]] = []
+    # The training job's folders of this fold-run: <study>-<arm>-r<round>-f<fold>-<time>.
+    named = re.compile(rf"{re.escape(f'{study}-{arm}-r{number}-f{fold}-')}[0-9]{{8}}-[0-9]{{6}}")
     for folder in sorted((root / "runs" / study).glob(f"{study}-{arm}-r{number}-f{fold}-*")):
         name = folder.relative_to(root).as_posix()
-        if name == run.run:
+        if name == run.run or not folder.is_dir() or not named.fullmatch(folder.name):
             continue
         try:
             record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue  # no record, or one that cannot be read: the run does not count
-        if not isinstance(record, dict) or record.get("study", "pilot") != study:
+            record = None
+        if not isinstance(record, dict):
+            raise StepError(
+                f"{run.run} is pinned, but the run.json of {name}, of the same fold-run, is"
+                " missing or cannot be read, so which run counts cannot be told"
+            )
+        if record.get("study", "pilot") != study:
+            found.append({"run": name, "status": "does not count", "why": f"not a run of {study}"})
             continue
         try:
             kept_run(record, name, arm, number, fold, config, first)
-        except StepError:
-            continue  # the run does not count
+        except StepError as error:
+            if newer_or_unknown(record, own):
+                raise StepError(
+                    f"{run.run} is pinned, but {name} of the same fold-run comes from a newer"
+                    " release, or one that cannot be told, and does not count (yet): a rerun"
+                    " after a code fault replaces the first run, so the fold-run waits for it"
+                    ' (pilot follow-up checks, section "Order", point 4)'
+                ) from None
+            why = str(error).removeprefix(f"{name}: ").removeprefix(f"{name} ")
+            found.append({"run": name, "status": "does not count", "why": why})
+            continue
         try:
             order = rival_order(run.record, run.run, record, name)
         except StepError:
