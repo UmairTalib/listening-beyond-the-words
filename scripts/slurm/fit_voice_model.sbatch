@@ -12,10 +12,16 @@
 # model all 16. Not yet timed on OMNI: opensmile on every x0 clip took 71.5 minutes in the
 # probe (job 12633359); a model of the affect model's size took 0.70 s per clip of 14.2 s
 # with 4 threads on a laptop (Apple M2, random weights), about 1.2 hours for all 5,883
-# clips; the fits and their 10,000 resamples take minutes. So about 2.5 hours at the
-# laptop's speed, and the limit is short's 6 hours. The job prints a projected end after
-# every 500 clips; if that lies past the limit, cancel it and submit it again with
-# --partition=medium --time=20:00:00 before the job's name.
+# clips (a review timed 0.92 s on the same laptop, about 1.5 hours); the fits and their
+# 10,000 resamples take minutes. So about 2.5 to 3 hours at the laptop's speed, and the limit
+# is short's 6 hours. After every 500 clips the job prints, in minutes since its start, when
+# its last clip would be measured at the pace so far. If that leaves less than 20 minutes
+# for the fits before the job's own limit, which it reads from squeue, the job stops at once
+# and ends failed: it then runs once more, from the same release into a new folder, with a
+# longer limit, as the rules page allows a job that fails without a code fault (section
+# "Order", point 4), for example
+#   scripts/slurm/submit.sh --partition=medium --time=20:00:00 fit_voice_model
+# Nothing needs watching. A failed folder is never read.
 #
 # Submit from an OMNI login node, once:
 #   scripts/slurm/submit.sh fit_voice_model
@@ -30,4 +36,7 @@
 set -euo pipefail
 source scripts/slurm/common.sh
 
+# The job's own limit, read by the job (empty if squeue cannot tell; then nothing stops early).
+LBW_TIME_LIMIT="$(squeue -h -j "${SLURM_JOB_ID:-}" -o %l 2> /dev/null || true)"
+export LBW_TIME_LIMIT
 python scripts/fit_voice_model.py "$@"

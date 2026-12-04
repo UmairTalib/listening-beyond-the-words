@@ -373,6 +373,70 @@ def test_a_turn_after_an_interruption_gives_no_value() -> None:
     assert (delays.tolist(), gaps.tolist()) == ([0.5, 1.0], [0.4])
 
 
+def test_a_reply_keeps_its_delay_when_the_interruption_lies_before_the_question() -> None:
+    # The interruption (4 to 6 s) lies between her first reply and the next question (7 to
+    # 8 s), not between that question and her reply to it (8.5 s): every delay stands.
+    found = turns(
+        participant=[(1_500, 3_000), (8_500, 9_500), (12_000, 13_000)],
+        interviewer=[(0, 1_000), (7_000, 8_000), (10_000, 11_000), (14_000, 15_000)],
+        interruptions=[(4_000, 6_000)],
+    )
+    delays, gaps = turn_measures(found)
+    assert (delays.tolist(), gaps.tolist()) == ([0.5, 0.5, 1.0], [])
+    # The same with the reviewer's second case: the reply at 4.5 s keeps its 0.5 s.
+    found = turns(
+        participant=[(500, 1_000), (4_500, 5_000)],
+        interviewer=[(0, 400), (3_000, 4_000), (6_000, 7_000)],
+        interruptions=[(1_500, 2_500)],
+    )
+    assert turn_measures(found)[0].tolist() == [0.1, 0.5]
+
+
+def test_a_reply_after_an_interruption_between_the_question_and_it_gives_no_delay() -> None:
+    # The question ends at 4 s, the interruption runs from 5 to 6 s, the reply starts at 7 s.
+    found = turns(
+        participant=[(1_500, 2_000), (7_000, 8_000), (9_500, 10_000)],
+        interviewer=[(0, 1_000), (3_000, 4_000), (8_500, 9_000), (11_000, 12_000)],
+        interruptions=[(5_000, 6_000)],
+    )
+    delays, gaps = turn_measures(found)
+    assert (delays.tolist(), gaps.tolist()) == ([0.5, 0.5], [])
+
+
+def test_an_interviewer_turn_lies_before_a_turn_only_if_it_ends_after_her_previous_one() -> None:
+    # (1.5, 2.0 s) ends exactly where her previous turn ends: no question lies before her
+    # second turn, so it gives an own gap, not a reply delay.
+    found = turns(
+        participant=[(1_000, 2_000), (2_500, 3_000)],
+        interviewer=[(0, 800), (1_500, 2_000), (4_000, 4_500)],
+    )
+    delays, gaps = turn_measures(found)
+    assert (delays.tolist(), gaps.tolist()) == ([0.2], [0.5])
+
+
+def test_an_interviewer_turn_lies_before_a_turn_only_if_it_starts_before_it() -> None:
+    # (3.0, 3.2 s) starts at the same millisecond as her second turn: an own gap of 1 s, not
+    # a reply delay of −0.2 s.
+    found = turns(
+        participant=[(1_000, 2_000), (3_000, 4_000)],
+        interviewer=[(0, 500), (3_000, 3_200), (5_000, 5_500)],
+    )
+    delays, gaps = turn_measures(found)
+    assert (delays.tolist(), gaps.tolist()) == ([0.5], [1.0])
+
+
+def test_an_interruption_that_only_overlaps_the_stretch_between_two_turns_drops_the_value() -> None:
+    # The question ends at 4 s, the interruption runs from 3.5 to 5 s, into the question, and
+    # the reply starts at 7 s: it overlaps the stretch without lying wholly inside it.
+    found = turns(
+        participant=[(1_500, 2_000), (7_000, 8_000)],
+        interviewer=[(0, 1_000), (3_000, 4_000), (9_000, 9_500)],
+        interruptions=[(3_500, 5_000)],
+    )
+    delays, gaps = turn_measures(found)
+    assert (delays.tolist(), gaps.tolist()) == ([0.5], [])
+
+
 def test_a_session_without_interviewer_turns_gives_neither_measure() -> None:
     found = turns(participant=[(1_000, 2_000), (3_000, 4_000)], interviewer=[])
     delays, gaps = turn_measures(found)

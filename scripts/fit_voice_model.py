@@ -77,7 +77,6 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -200,6 +199,8 @@ ORDER = 'pilot follow-up checks, section "Order"'
 NOT_APPLICABLE = "not applicable"
 SE_CELL = "not computed: differences only"  # as in the pilot analysis, section "Intervals"
 PROGRESS_EVERY = 500  # clips between two progress lines
+TIME_LIMIT = "LBW_TIME_LIMIT"  # the job's time limit as squeue prints it (%l); the job file sets it
+FIT_MINUTES = 20  # kept free before the limit for what follows the clips: the fits and the table
 MODEL = "model"
 DIFFERENCE = "difference"
 MINUS = "_minus_"  # a difference: the first row minus the second
@@ -208,8 +209,8 @@ LIMITS = (
     "limits: the model is adapted, not the paper's: its timing measures and extraction rules"
     " are this study's (Perez-Toro et al. 2026, https://arxiv.org/abs/2610.06465, lists"
     " neither)",
-    "limits: the paper has 140 participants and its own folds; here there are the pilot's"
-    " participants in the pilot's folds",
+    "limits: the paper has 140 participants and its own folds; here there are {participants}"
+    " in the pilot's folds",
     "limits: the intervals cover the sampling of test participants, not the fitted models or"
     " the choice of measures",
     "limits: the bands are read on point estimates; in the pilot, the 95% intervals of such"
@@ -219,9 +220,55 @@ LIMITS = (
 )
 
 
-def utc_in(seconds: float) -> str:
-    """The UTC time this many seconds from now, to the minute."""
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).strftime("%H:%M UTC")
+def limit_minutes(text: str | None) -> float | None:
+    """The job's time limit in minutes, from squeue's %l; None if unknown or unlimited.
+
+    squeue prints a limit as [days-]hours:minutes:seconds, minutes:seconds or a word such
+    as UNLIMITED.
+    """
+    if not text or not text.strip():
+        return None
+    value = text.strip()
+    days = 0
+    if "-" in value:
+        first, value = value.split("-", 1)
+        if not first.isdigit():
+            return None
+        days = int(first)
+    parts = value.split(":")
+    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return None
+    numbers = [0] * (3 - len(parts)) + [int(part) for part in parts]
+    hours, minutes, seconds = numbers if len(parts) > 1 else (0, numbers[2], 0)
+    return days * 1440 + hours * 60 + minutes + seconds / 60
+
+
+def check_time(job: "Job", done: int, total: int, clip_seconds: float) -> None:
+    """Print where the clips stand; stop the job if they would end too close to its limit.
+
+    The clips are measured at the pace so far; the fits and the table after them need up to
+    ``FIT_MINUTES`` more. Where the job's limit (``TIME_LIMIT``, which the job file sets
+    from squeue) leaves no room for both, the job stops at once rather than at the limit,
+    so that it can run once more, from the same release into a new folder, with a longer
+    limit (pilot follow-up checks, section "Order", point 4). Times are minutes since the
+    job's start, so that no time zone enters.
+    """
+    minutes = (time.monotonic() - job.started) / 60
+    projected = minutes + clip_seconds / done * (total - done) / 60
+    limit = limit_minutes(os.environ.get(TIME_LIMIT))
+    known = "no known limit" if limit is None else f"a limit of {limit:.0f} min"
+    print(
+        f"clips: {done:,} of {total:,} measured after {minutes:.0f} min of the job; at this"
+        f" pace the last one is measured at about {projected:.0f} min ({known})"
+    )
+    if limit is not None and projected + FIT_MINUTES > limit:
+        raise StepError(
+            f"at this pace the clips end at about {projected:.0f} min, which leaves less than"
+            f" {FIT_MINUTES} min for the fits before the job's limit of {limit:.0f} min: the"
+            " job stops now. Submit it once more from the same release with a longer limit"
+            ' (pilot follow-up checks, section "Order", point 4), such as'
+            " scripts/slurm/submit.sh --partition=medium --time=20:00:00 fit_voice_model"
+        )
 
 
 def level_name(level: float) -> str:
@@ -705,11 +752,7 @@ def measure_clips(job: Job, inputs: Inputs, affect: Affect, state: Progress) -> 
         seconds["affect"] += time.monotonic() - clock
         done = index + 1
         if done % PROGRESS_EVERY == 0 and done < total:
-            elapsed = time.monotonic() - began
-            print(
-                f"clips: {done:,} of {total:,} measured; projected end"
-                f" {utc_in(elapsed / done * (total - done))}"
-            )
+            check_time(job, done, total, time.monotonic() - began)
     state.segment = None
     del extractor
     found_pauses = sum(len(values) for values in lengths)
@@ -1034,11 +1077,12 @@ def voice_model_job(state: Progress) -> None:
     for name in READ:
         print(f"reading: {name} has a mean AUROC of {read[name]['printed']}: {read[name]['band']}")
     print(f"reading: {read['statement']}")
-    for line in LIMITS:
+    limits = [line.format(participants=len(people.labels)) for line in LIMITS]
+    for line in limits:
         print(line)
     job.results["rows"] = len(table)
     job.results["reading"] = read
-    job.results["limits"] = list(LIMITS)
+    job.results["limits"] = limits
     job.info["outputs"][TABLE] = write_table(table, job.run_dir / TABLE)
     minutes = (time.monotonic() - job.started) / 60
     job.info.update(status="done", finished_utc=utc_now(), minutes=round(minutes, 2))

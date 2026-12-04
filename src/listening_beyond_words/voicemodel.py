@@ -415,15 +415,17 @@ def turn_measures(turns: Turns) -> tuple[np.ndarray, np.ndarray]:
     Pilot follow-up checks, section "The voice model", bullet "25 timing measures". Only the
     participant's turns within the interview count, from the start of the interviewer's
     first turn to the end of her last; turns that touch or overlap are one turn
-    (``cut.Turns.participant``). For each such turn, the stretch before it runs from the
-    end of the participant's previous turn (for the first turn, from the interview's start)
-    to its own start. If a widened interruption lies in that stretch, the turn gives no
-    value. Otherwise an interviewer turn lies before it if it starts before the turn and
-    ends after the participant's previous turn (for the first turn, any that starts before
-    it): the reply delay is then the turn's start minus the latest end of those interviewer
-    turns, negative when the participant starts before she has finished. Where no
-    interviewer turn lies before a turn, the time since the end of the participant's
-    previous turn is an own gap. A session without interviewer turns gives neither.
+    (``cut.Turns.participant``). An interviewer turn lies before a participant turn if it
+    starts before the turn and ends after the participant's previous turn (for the first
+    turn, any that starts before it): the reply delay is then the turn's start minus the
+    latest end of those interviewer turns, negative when the participant starts before she
+    has finished. Where no interviewer turn lies before a turn, the time since the end of
+    the participant's previous turn is an own gap. A pair of turns with a widened
+    interruption between them gives no value: for a reply delay the pair is the
+    interviewer turn that ends last and the participant turn, for an own gap the
+    participant's previous turn and this one, and an interruption lies between them if it
+    starts before the later one starts and ends after the earlier one ends. A session
+    without interviewer turns gives neither.
 
     Args:
         turns: The session's turns, in whole milliseconds (``cut.session_turns``).
@@ -443,19 +445,23 @@ def turn_measures(turns: Turns) -> tuple[np.ndarray, np.ndarray]:
     own = own[(own[:, 0] >= begin) & (own[:, 1] <= end)]
     own = own[np.lexsort((own[:, 1], own[:, 0]))]
     breaks = np.asarray(turns.interruptions, dtype=np.int64).reshape(-1, 2)
+
+    def between(since: int, until: int) -> bool:
+        """Whether an interruption lies between a turn ending at since and one starting at until."""
+        return bool(len(breaks)) and bool(((breaks[:, 0] < until) & (breaks[:, 1] > since)).any())
+
     delays: list[int] = []
     gaps: list[int] = []
     for place, (start, _) in enumerate(own.tolist()):
         previous = int(own[place - 1, 1]) if place else None
-        since = begin if previous is None else previous
-        if len(breaks) and bool(((breaks[:, 0] < start) & (breaks[:, 1] > since)).any()):
-            continue
         before = interviewer[:, 0] < start
         if previous is not None:
             before &= interviewer[:, 1] > previous
         if before.any():
-            delays.append(start - int(interviewer[before, 1].max()))
-        elif previous is not None:
+            latest = int(interviewer[before, 1].max())
+            if not between(latest, start):
+                delays.append(start - latest)
+        elif previous is not None and not between(previous, start):
             gaps.append(start - previous)
     return (
         np.asarray(delays, dtype=np.float64) / 1000.0,

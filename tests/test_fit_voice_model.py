@@ -33,14 +33,17 @@ from sklearn.preprocessing import StandardScaler
 
 import voicemodel_fakes as fakes
 from listening_beyond_words.evaluation import draw_counts, draws_sha256
-from listening_beyond_words.probe import segment_targets, target_settings
+from listening_beyond_words.probe import LOUDNESS, segment_targets, target_settings
 from listening_beyond_words.runinfo import STOPPED, item_seed
 from listening_beyond_words.voicemodel import (
     AS_REPORTED,
+    BETWEEN_TURNS,
     IN_THE_CLIPS,
     NOT_SEEN,
     NOT_SEEN_HERE,
     ROWS,
+    WEAKER,
+    VoiceModelSettings,
     Wav2Vec2Affect,
     row_size,
 )
@@ -203,10 +206,12 @@ def turn_values(session: int) -> tuple[list[float], list[float]]:
     delays: list[float] = []
     gaps: list[float] = []
     for place, (start, _) in enumerate(own):
-        since = own[place - 1][1] if place else begin
-        if any(a < start and b > since for a, b in breaks):
-            continue
         before = [b for a, b in hers if a < start and (place == 0 or b > own[place - 1][1])]
+        # A pair of turns with an interruption between them gives no value: the interviewer
+        # turn that ends last and the reply, or her previous turn and this one.
+        since = max(before) if before else (own[place - 1][1] if place else None)
+        if since is not None and any(a < start and b > since for a, b in breaks):
+            continue
         if before:
             delays.append((start - max(before)) / 1000.0)
         elif place:
@@ -535,6 +540,11 @@ def test_the_reading_follows_the_bands_of_the_two_rows_that_are_read(
     assert read["bounds"] == {"as_reported_at_least": 0.68, "not_seen_below": 0.6}
     assert f"reading: {NOT_SEEN_HERE}" in done.out
     assert done.info["results"]["limits"][0].startswith("limits: the model is adapted")
+    # The second limit gives the number of participants, as the page does (189 on OMNI).
+    count = len(workspace.labels)
+    second = f"limits: the paper has 140 participants and its own folds; here there are {count} in"
+    assert done.info["results"]["limits"][1].startswith(second)
+    assert second in done.out
     assert sum(line.startswith(("limits: ", "post hoc: ")) for line in done.out.splitlines()) == 5
     # With lower bounds the same numbers are read as "as reported", in the clips.
     workspace.settings["reading"] = {"as_reported_at_least": 0.3, "not_seen_below": 0.2}
@@ -544,6 +554,219 @@ def test_the_reading_follows_the_bands_of_the_two_rows_that_are_read(
     assert lower.info["results"]["reading"]["statement"] == IN_THE_CLIPS
     assert lower.table()["band"].tolist()[:2] == [AS_REPORTED, AS_REPORTED]
     assert lower.table()["mean"].tolist() == table["mean"].tolist()
+
+
+def test_each_read_row_gets_its_own_band_and_the_reading_follows_the_pair(
+    workspace: VoiceWorkspace, done: fakes.Ended
+) -> None:
+    # Bounds between the two rows' exact means, so that one row is "as reported" and the
+    # other "not seen": the reading then depends on which row is which.
+    means = {name: Fraction(done.info["results"]["reading"][name]["exact"]) for name in READ_ROWS}
+    low, high = sorted(means.values())
+    assert low < high
+    as_reported = Fraction(math.floor(high * 10_000), 10_000)  # at most the higher mean
+    not_seen = Fraction(math.floor(low * 10_000) + 1, 10_000)  # above the lower mean
+    assert low < not_seen <= as_reported <= high
+    workspace.settings["reading"] = {
+        "as_reported_at_least": float(as_reported),
+        "not_seen_below": float(not_seen),
+    }
+    workspace.write_settings()
+    ended = run_job(workspace)
+    assert ended.ended == "done", ended.out
+    bands = {name: AS_REPORTED if means[name] == high else NOT_SEEN for name in READ_ROWS}
+    read = ended.info["results"]["reading"]
+    assert {name: read[name]["band"] for name in READ_ROWS} == bands
+    assert ended.table()["band"].tolist()[:2] == [bands[name] for name in READ_ROWS]
+    expected = IN_THE_CLIPS if bands["in_clips_109"] == AS_REPORTED else BETWEEN_TURNS
+    assert read["statement"] == expected
+
+
+READ_ROWS = ("all_119", "in_clips_109")
+
+
+def row_of_value(module: Any, name: str, value: Fraction) -> Any:
+    """A model's row whose 10 fold values are all ``value``, exact."""
+    return module.Row(
+        name, module.MODEL, row_size(name), [value] * 10, [1] * 5 + [2] * 5, np.zeros(1), 0, (0, 0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("all_mean", "clips_mean", "bands", "statement"),
+    [
+        (Fraction(3, 5), Fraction(17, 25), (WEAKER, AS_REPORTED), IN_THE_CLIPS),
+        (Fraction(17, 25), Fraction(3, 5), (AS_REPORTED, WEAKER), BETWEEN_TURNS),
+    ],
+)
+def test_the_job_reads_a_mean_exactly_on_a_bound_as_that_bounds_band(
+    all_mean: Fraction, clips_mean: Fraction, bands: tuple[str, str], statement: str
+) -> None:
+    # 0.6 in binary lies below 3/5, so a band read on a float would say "not seen" there.
+    from x1_fakes import load_script
+
+    module = load_script("fit_voice_model")
+    path = REPO / "configs" / "pilot" / "voice_model.yaml"
+    settings = VoiceModelSettings.from_config(yaml.safe_load(path.read_text(encoding="utf-8")))
+    job = type("Job", (), {"settings": settings})()
+    rows = [
+        row_of_value(module, "all_119", all_mean),
+        row_of_value(module, "in_clips_109", clips_mean),
+    ]
+    read = module.read_rows(job, rows)
+    assert (read["all_119"]["band"], read["in_clips_109"]["band"]) == bands
+    assert read["statement"] == statement
+
+
+def test_a_rows_dropped_cell_is_the_most_numbers_dropped_in_any_fold_run(
+    workspace: VoiceWorkspace,
+) -> None:
+    dropped = [1, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+    def prepare(module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        real = module.fold_runs
+
+        def planted(*args: Any) -> Any:
+            found = real(*args)
+            if args[-1] == "all_119":
+                return [
+                    run._replace(dropped=count) for run, count in zip(found, dropped, strict=True)
+                ]
+            return found
+
+        monkeypatch.setattr(module, "fold_runs", planted)
+
+    ended = run_job(workspace, prepare=prepare)
+    assert ended.ended == "done", ended.out
+    assert str(row_of(ended.table(), "all_119")["dropped_most"]) == "2"
+
+
+SENTINEL_RATING = 4.2718281
+SENTINEL_LEVEL = -12.345678
+
+
+class PlantedAffect(FakeAffect):
+    """The affect stand-in, with a planted rating on the first clip after the silence check."""
+
+    def ratings(self, samples: np.ndarray) -> np.ndarray:
+        found = super().ratings(samples)
+        if len(self.clips) == 2:
+            found = found.copy()
+            found[0] = SENTINEL_RATING
+        return found
+
+
+def test_no_clips_rating_or_level_reaches_a_stream_the_record_or_the_table(
+    workspace: VoiceWorkspace,
+) -> None:
+    def prepare(module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(module, "PROGRESS_EVERY", 1)  # a progress line after every clip
+        real = module.segment_targets
+        calls: list[int] = []
+
+        def planted(*args: Any, **kwargs: Any) -> Any:
+            found = real(*args, **kwargs)
+            calls.append(1)
+            if len(calls) == 1:
+                found.values[LOUDNESS] = SENTINEL_LEVEL
+            return found
+
+        monkeypatch.setattr(module, "segment_targets", planted)
+
+    ended = run_job(workspace, prepare=prepare, affect=PlantedAffect())
+    assert ended.ended == "done", ended.out
+    texts = [
+        ended.streams,
+        (ended.folder / "run.json").read_text(encoding="utf-8"),
+        (ended.folder / "voice_model.csv").read_text(encoding="utf-8"),
+    ]
+    for text in texts:
+        for planted in ("4.2718", "4.271828", "12.3456", "12.3457", "12.345678"):
+            assert planted not in text
+
+
+# The record holds aggregates only: exactly these blocks and keys, so that no number per
+# participant or segment can join it unnoticed.
+RESULT_KEYS = {
+    "counts": {
+        "fold_runs",
+        "folds",
+        "negatives",
+        "participants",
+        "parts",
+        "positives",
+        "segments",
+        "sessions_without_interviewer_turns",
+        "women",
+    },
+    "affect": {"silence_ratings", "torch_threads"},
+    "minutes": {"affect_model", "clips", "models", "participants"},
+    "clips": {
+        "affect_minutes",
+        "affect_seconds_per_clip",
+        "opensmile_minutes",
+        "parts_short",
+        "parts_unmeasured",
+        "pauses",
+        "segments_without_a_level",
+        "segments_without_a_speech_rate",
+        "segments_without_any_measure",
+        "word_overlaps",
+    },
+    "timing": {"own_gap", "pause_length", "pause_ratio", "reply_delay", "speech_rate"},
+    "missing": {"affect", "egemaps", "gender", "level", "timing_in_clips", "timing_outside_clips"},
+    "rows": None,
+    "reading": {"all_119", "bounds", "in_clips_109", "statement"},
+    "limits": None,
+}
+
+
+def test_the_record_holds_exactly_its_blocks_of_aggregates(done: fakes.Ended) -> None:
+    results = done.info["results"]
+    assert set(results) == set(RESULT_KEYS)
+    for block, keys in RESULT_KEYS.items():
+        if keys is not None:
+            assert set(results[block]) == keys, block
+    assert isinstance(results["rows"], int)
+    assert all(isinstance(line, str) for line in results["limits"])
+    for measure in RESULT_KEYS["timing"]:
+        assert set(results["timing"][measure]) == {"participants_without_a_value", "values"}
+    for group in RESULT_KEYS["missing"]:
+        assert set(results["missing"][group]) == {"participants", "values"}
+    for name in READ_ROWS:
+        assert set(results["reading"][name]) == {"band", "exact", "mean", "printed"}
+    assert set(results["reading"]["bounds"]) == {"as_reported_at_least", "not_seen_below"}
+    assert set(results["affect"]["silence_ratings"]) == {"arousal", "dominance", "valence"}
+    # Counts are whole numbers, apart from the folds' class counts per round and fold.
+    counts = results["counts"]
+    assert all(isinstance(counts[key], int) for key in RESULT_KEYS["counts"] - {"folds"})
+    assert set(counts["folds"]) == {"r1", "r2"}
+    for folds in counts["folds"].values():
+        assert set(folds) == {f"f{fold}" for fold in range(1, 6)}
+        assert all(set(found) == {"positives", "negatives"} for found in folds.values())
+
+
+def test_the_job_refuses_word_times_that_do_not_give_x0s_segments_before_any_clip(
+    workspace: VoiceWorkspace,
+) -> None:
+    session = SESSIONS[0]
+    run = workspace.root / workspace.config["segments"]["run"]
+    words = pd.read_parquet(run / "words.parquet")
+    words = words[~((words["session"] == session) & words["kept"])].reset_index(drop=True)
+    words.to_parquet(run / "words.parquet", index=False)
+    record = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    record["outputs"]["words.parquet"] = sha256_of(run / "words.parquet")
+    (run / "run.json").write_text(json.dumps(record), encoding="utf-8")
+    rater = FakeAffect()
+    ended = run_job(workspace, affect=rater)
+    manifest = workspace.manifest()
+    missing = int((manifest["session"] == session).sum())
+    assert missing > 0
+    assert f"the pinned word times do not give the clips of x0: {missing} segments in only one" in (
+        failure(ended)
+    )
+    assert rater.clips == []  # refused before the affect model rated anything
+    assert not (ended.folder / "voice_model.csv").exists()
 
 
 def test_two_runs_write_byte_identical_tables(workspace: VoiceWorkspace, done: fakes.Ended) -> None:
@@ -842,6 +1065,60 @@ def test_a_job_that_slurm_stops_is_left_failed_with_no_table(workspace: VoiceWor
     assert not (ended.folder / "voice_model.csv").exists()
 
 
+@pytest.mark.parametrize(
+    ("text", "minutes"),
+    [
+        ("6:00:00", 360.0),
+        ("20:00:00", 1200.0),
+        ("1-00:00:00", 1440.0),
+        ("1-12:30:00", 2190.0),
+        ("30:00", 30.0),
+        ("0:30", 0.5),
+        ("45", 45.0),
+        ("UNLIMITED", None),
+        ("", None),
+        (None, None),
+        ("6:00:xx", None),
+    ],
+)
+def test_the_jobs_limit_is_read_from_squeues_format(
+    text: str | None, minutes: float | None
+) -> None:
+    from x1_fakes import load_script
+
+    assert load_script("fit_voice_model").limit_minutes(text) == minutes
+
+
+def every_clip(module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "PROGRESS_EVERY", 1)  # a line after every clip
+
+
+def test_a_job_whose_clips_would_end_too_close_to_its_limit_stops_early_with_no_table(
+    workspace: VoiceWorkspace,
+) -> None:
+    ended = run_job(workspace, prepare=every_clip, env={"LBW_TIME_LIMIT": "0:30"})
+    assert "clips: 1 of " in ended.out
+    assert "(a limit of 0 min)" in ended.out
+    line = failure(ended)
+    assert "which leaves less than 20 min for the fits before the job's limit of 0 min" in line
+    assert "--partition=medium --time=20:00:00 fit_voice_model" in line
+    assert ended.info["status"] == "failed"
+    assert not (ended.folder / "voice_model.csv").exists()
+
+
+def test_a_job_within_its_limit_or_with_none_known_prints_its_pace_and_ends_done(
+    workspace: VoiceWorkspace,
+) -> None:
+    cases = (("6:00:00", "(a limit of 360 min)", "992"), (None, "(no known limit)", "993"))
+    for limit, said, job in cases:
+        ended = run_job(workspace, job=job, prepare=every_clip, env={"LBW_TIME_LIMIT": limit})
+        assert ended.ended == "done", ended.out
+        lines = [line for line in ended.out.splitlines() if "measured after" in line]
+        assert lines
+        assert all(said in line for line in lines)
+        assert all("UTC" not in line for line in lines)
+
+
 def test_a_fit_that_does_not_converge_stops_the_job_with_no_table(
     workspace: VoiceWorkspace,
 ) -> None:
@@ -963,6 +1240,9 @@ def test_the_job_file_asks_for_16_cpus_and_16_gb_of_the_short_partition_for_six_
     assert text.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail\nsource scripts/slurm/common.sh\n" in text
     assert text.endswith('python scripts/fit_voice_model.py "$@"\n')
+    # The job reads its own limit from squeue, and an unknown one stops nothing early.
+    limit = 'LBW_TIME_LIMIT="$(squeue -h -j "${SLURM_JOB_ID:-}" -o %l 2> /dev/null || true)"'
+    assert f"{limit}\nexport LBW_TIME_LIMIT\n" in text
     first_command = text.splitlines().index("set -euo pipefail")
     assert all(text.splitlines().index(line) < first_command for line in sbatch)
     assert "--gres" not in text  # a CPU job: no GPU is asked for

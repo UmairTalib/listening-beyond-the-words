@@ -10,6 +10,7 @@ import copy
 import math
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,7 @@ from listening_beyond_words.probe import (
     ConvergenceError,
     ProbeSettings,
     TargetSettings,
+    check_words,
     fit_logistic,
     fit_ridge,
     fold_r2,
@@ -763,3 +765,45 @@ def test_the_targets_through_the_real_opensmile_on_synthetic_tones() -> None:
     assert found.measures.notna().sum() >= 80
     for name, value in found.values.items():
         assert math.isfinite(value), name
+
+
+# The word times against x0's clips (probe.check_words) -----------------------------------------
+
+
+def word_parts(rows: list[tuple[str, int, int]]) -> pd.DataFrame:
+    """The word times' parts: segment, its participant and the words of the part."""
+    return pd.DataFrame(rows, columns=["segment", "session", "n_words"])
+
+
+def clip_rows(spec: dict[str, tuple[int, int]]) -> dict[str, SimpleNamespace]:
+    """x0's manifest rows by segment: the participant and the clip's number of parts."""
+    return {
+        segment: SimpleNamespace(session=session, part_starts=[0] * parts)
+        for segment, (session, parts) in spec.items()
+    }
+
+
+def test_check_words_passes_word_times_that_give_every_clip() -> None:
+    clips = clip_rows({"317_001": (317, 2), "318_001": (318, 1)})
+    parts = word_parts([("317_001", 317, 30), ("317_001", 317, 10), ("318_001", 318, 40)])
+    check_words(parts, clips, ["317_001", "318_001"], 40)
+
+
+def test_check_words_refuses_a_segment_of_another_participant() -> None:
+    clips = clip_rows({"317_001": (317, 2), "318_001": (318, 1)})
+    parts = word_parts([("317_001", 318, 30), ("317_001", 318, 10), ("318_001", 318, 40)])
+    with pytest.raises(
+        StepError,
+        match=r": 0 segments in only one of them, 0 with another number of parts, 0 without 40"
+        r" words and 1 of another participant$",
+    ):
+        check_words(parts, clips, ["317_001", "318_001"], 40)
+
+
+@pytest.mark.parametrize("found", [1, 3])
+def test_check_words_refuses_a_segment_with_fewer_or_more_parts_than_its_clip(found: int) -> None:
+    clips = clip_rows({"317_001": (317, 2), "318_001": (318, 1)})
+    words = [40 // found + (40 % found if place == 0 else 0) for place in range(found)]
+    parts = word_parts([*(("317_001", 317, n) for n in words), ("318_001", 318, 40)])
+    with pytest.raises(StepError, match=r", 1 with another number of parts, 0 without 40 words"):
+        check_words(parts, clips, ["317_001", "318_001"], 40)
