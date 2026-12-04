@@ -67,7 +67,7 @@ Each value is the mean of 10 per-fold AUROCs. CPG − B0 is +0.047 on the origin
 ## Repository layout
 
 ```text
-src/listening_beyond_words/   library code: data pipeline, clip versions, encoder caches, the CPG loss, training, the analysis of the test scores and the pilot's diagnostics
+src/listening_beyond_words/   library code: data pipeline, clip versions, encoder caches, the CPG loss, training, the analysis of the test scores, the pilot's diagnostics and its follow-up checks
 tests/                        unit tests on synthetic data
 configs/                      settings and pins: data.yaml, models.yaml, the shared training settings, one config per arm, the analysis settings (evaluate.yaml), those of the diagnostics (probe.yaml, power.yaml) and those of the follow-up checks (voice_model.yaml, cpg_noref.yaml, noref.yaml and configs/pilot2/)
 scripts/                      one Python script per pipeline step and shell scripts for OMNI; scripts/slurm/ holds the Slurm job files
