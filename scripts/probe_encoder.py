@@ -182,9 +182,11 @@ READING = (
     "limits: pooled features give only a lower bound, because the language model reads the"
     " whole sequence; the planted-cue check that covers this is left for the thesis",
     "limits: padding and gaps are left out",
-    "for scale, cited and not recomputed: probes on mean-pooled features of similar encoders"
-    " reached 0.54 to 0.56 AUROC on DAIC-WOZ, against 0.75 for 119 voice features"
-    " (Perez-Toro et al. 2026, https://arxiv.org/abs/2610.06465)",
+    "for scale, cited and not recomputed: in cross-validation on DAIC-WOZ, probes on the"
+    " mean-pooled layers of five speech encoders reached 0.54 (Whisper) to 0.66 AUROC, and a"
+    " probe on the latent embeddings of the audio language model Qwen2-Audio 0.56, against 0.75"
+    " for a model on 119 voice features (Perez-Toro et al. 2026,"
+    " https://arxiv.org/abs/2610.06465, a preprint)",
     "for scale, cited and not recomputed: the arms' AUROCs in round 1, on the same folds"
     " (x0: zero-shot 0.7220, B0 0.6330, B1 0.6240, CPG 0.6791; rev: 0.5177, 0.5174, 0.5384,"
     " 0.5435; reports/pilot/summary.csv)",

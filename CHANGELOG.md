@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- 2026-12-04: `scripts/probe_encoder.py` prints the citation of Perez-Toro et al. 2026 as `docs/pilot_diagnostics.md` gives it since 2026-11-28. The probe job ran once with the earlier wording (job 12633359), which the page records; no number changes.
 - 2026-11-28: the citation of Perez-Toro et al. 2026 in `docs/pilot_diagnostics.md` (section "Pooled-encoder probe", bullet "Reading and limits") now gives the paper's numbers exactly: in cross-validation, probes on five speech encoders reached 0.54 (Whisper) to 0.66 AUROC and a probe on Qwen2-Audio's embeddings 0.56, against 0.75 for 119 voice features. It had said 0.54 to 0.56 for "similar encoders", which covers three of the five. The probe job printed the earlier wording; no number or rule changes.
 
 ## [0.1.2] - 2026-11-27
