@@ -100,14 +100,19 @@ from listening_beyond_words.probe import (
     FoldFit,
     ProbeSettings,
     TargetSettings,
+    bounds_of,
+    check_words,
     fold_r2,
     kept_vectors,
     logistic_folds,
+    part_words,
+    participant_means,
     pooled,
     resampled_auroc,
     resampled_r2,
     ridge_folds,
     segment_targets,
+    target_settings,
 )
 from listening_beyond_words.reports import write_table
 from listening_beyond_words.runinfo import (
@@ -131,7 +136,6 @@ from listening_beyond_words.settings import Workspace, get_workspace
 from listening_beyond_words.voicecheck import (
     FEMALE,
     FUNCTIONAL_NAMES,
-    PITCH_WINDOW_SAMPLES,
     Smile,
 )
 
@@ -178,9 +182,11 @@ READING = (
     "limits: pooled features give only a lower bound, because the language model reads the"
     " whole sequence; the planted-cue check that covers this is left for the thesis",
     "limits: padding and gaps are left out",
-    "for scale, cited and not recomputed: probes on mean-pooled features of similar encoders"
-    " reached 0.54 to 0.56 AUROC on DAIC-WOZ, against 0.75 for 119 voice features"
-    " (Perez-Toro et al. 2026, https://arxiv.org/abs/2610.06465)",
+    "for scale, cited and not recomputed: in cross-validation on DAIC-WOZ, probes on the"
+    " mean-pooled layers of five speech encoders reached 0.54 (Whisper) to 0.66 AUROC, and a"
+    " probe on the latent embeddings of the audio language model Qwen2-Audio 0.56, against 0.75"
+    " for a model on 119 voice features (Perez-Toro et al. 2026,"
+    " https://arxiv.org/abs/2610.06465, a preprint)",
     "for scale, cited and not recomputed: the arms' AUROCs in round 1, on the same folds"
     " (x0: zero-shot 0.7220, B0 0.6330, B1 0.6240, CPG 0.6791; rev: 0.5177, 0.5174, 0.5384,"
     " 0.5435; reports/pilot/summary.csv)",
@@ -246,33 +252,6 @@ class Job:
         return minutes
 
 
-def target_settings(config: Mapping[str, Any], settings: ProbeSettings) -> TargetSettings:
-    """The settings of the voice measures that the targets share with the voice checks."""
-    try:
-        voice = config["word_check"]["voice"]
-        level_rms, min_samples = voice["level_rms"], voice["min_part_samples"]
-        peak_limit = config["views"]["peak_limit"]
-    except (KeyError, TypeError):
-        raise StepError(
-            "data.yaml holds no word_check.voice.level_rms, word_check.voice.min_part_samples"
-            " or views.peak_limit, which the targets read"
-        ) from None
-    if (
-        not isinstance(level_rms, float)
-        or not 0.0 < level_rms < 1.0
-        or not isinstance(peak_limit, float)
-        or not 0.0 < peak_limit < 1.0
-        or isinstance(min_samples, bool)
-        or not isinstance(min_samples, int)
-        or min_samples < PITCH_WINDOW_SAMPLES
-    ):
-        raise StepError(
-            "data.yaml: word_check.voice.level_rms and views.peak_limit must lie between 0 and"
-            f" 1, and word_check.voice.min_part_samples must be at least {PITCH_WINDOW_SAMPLES}"
-        )
-    return TargetSettings(settings.words, level_rms, peak_limit, min_samples)
-
-
 def start(state: Progress) -> Job:
     """Stage 1: refuse to run outside a clean Slurm job at the newest release; the folder."""
     stop_on_sigterm()
@@ -293,7 +272,7 @@ def start(state: Progress) -> Job:
     settings = ProbeSettings.from_config(content)
     data = CONFIG.read_bytes()
     config = yaml.safe_load(data.decode("utf-8"))
-    measured = target_settings(config, settings)
+    measured = target_settings(config, settings.words)
     voxtral = load_pins(MODELS)["voxtral"]
     workspace = get_workspace()
     run_dir = workspace.derived / FOLDER / f"run-{job}"
@@ -479,76 +458,6 @@ class Inputs:
     words: dict[str, list[tuple[np.ndarray, np.ndarray]]]
     caches: dict[str, PinnedCache]
     width: int
-
-
-def part_words(
-    words: pd.DataFrame, parts: pd.DataFrame
-) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
-    """Each segment's word times, part by part in clip order, each part's words in time order."""
-    keys = ["session", "line", "word_index"]
-    table = words.loc[:, [*keys, "start", "end"]].astype(
-        {"session": np.int64, "line": np.int64, "word_index": np.int64}
-    )
-    indexed = table.set_index(keys)
-    if indexed.index.has_duplicates:
-        raise StepError("the pinned word times hold a word twice (session, line and index)")
-    sizes = parts["n_words"].to_numpy(dtype=np.int64)
-    within = np.arange(int(sizes.sum())) - np.repeat(np.cumsum(sizes) - sizes, sizes)
-    wanted = pd.MultiIndex.from_arrays(
-        [
-            np.repeat(parts["session"].to_numpy(dtype=np.int64), sizes),
-            np.repeat(parts["line"].to_numpy(dtype=np.int64), sizes),
-            np.repeat(parts["first"].to_numpy(dtype=np.int64), sizes) + within,
-        ],
-        names=keys,
-    )
-    times = indexed.reindex(wanted)
-    if times.isna().to_numpy().any():
-        raise StepError("the pinned word times lack a word of a segment's part")
-    expanded = pd.DataFrame(
-        {
-            "segment": np.repeat(parts["segment"].astype(str).to_numpy(), sizes),
-            "position": np.repeat(parts["position"].to_numpy(dtype=np.int64), sizes),
-            "index": wanted.get_level_values("word_index").to_numpy(dtype=np.int64),
-            "start": times["start"].to_numpy(dtype=np.float64),
-            "end": times["end"].to_numpy(dtype=np.float64),
-        }
-    ).sort_values(["segment", "position", "start", "index"], kind="stable")
-    found: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
-    for (segment, _), part in expanded.groupby(["segment", "position"], sort=True):
-        found.setdefault(str(segment), []).append(
-            (part["start"].to_numpy(dtype=np.float64), part["end"].to_numpy(dtype=np.float64))
-        )
-    return found
-
-
-def bounds_of(row: Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """A manifest row's part bounds, as whole numbers."""
-    starts = tuple(int(value) for value in row.part_starts)
-    return starts, tuple(int(value) for value in row.part_ends)
-
-
-def check_words(
-    parts: pd.DataFrame, rows: Mapping[str, Any], segments: Sequence[str], words: int
-) -> None:
-    """Stop unless the word times give every segment of x0's clips, its parts and its words."""
-    counted = parts.groupby("segment")["n_words"].agg(["size", "sum"])
-    counted.index = counted.index.astype(str)
-    owner = parts.drop_duplicates("segment").set_index("segment")["session"]
-    owner.index = owner.index.astype(str)
-    shared = [segment for segment in segments if segment in counted.index]
-    differ = len(set(counted.index) ^ set(segments))
-    wrong_parts = sum(
-        int(counted.loc[segment, "size"]) != len(rows[segment].part_starts) for segment in shared
-    )
-    wrong_words = int((counted["sum"] != words).sum())
-    wrong_owner = sum(int(owner[segment]) != int(rows[segment].session) for segment in shared)
-    if differ or wrong_parts or wrong_words or wrong_owner:
-        raise StepError(
-            f"the pinned word times do not give the clips of {TARGET_VIEW}: {differ} segments"
-            f" in only one of them, {wrong_parts} with another number of parts,"
-            f" {wrong_words} without {words} words and {wrong_owner} of another participant"
-        )
 
 
 def check_caches(
@@ -862,14 +771,6 @@ def difference(first: Row, second: Row, view: str, model: str) -> Row:
         None,
         NOT_APPLICABLE,
     )
-
-
-def participant_means(matrix: np.ndarray, owners: np.ndarray, count: int) -> np.ndarray:
-    """Each participant's mean over their segments, NaN skipped; NaN if none has a value."""
-    means = pd.DataFrame(matrix).groupby(owners, sort=True).mean()
-    if list(means.index) != list(range(count)):
-        raise StepError("a labelled participant has no segment to average")
-    return means.to_numpy(dtype=np.float64)
 
 
 def fit_probes(

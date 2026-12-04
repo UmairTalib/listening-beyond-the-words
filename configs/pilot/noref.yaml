@@ -1,0 +1,17 @@
+# Settings of the analysis of cpg_noref; see docs/pilot_followup.md, section "CPG without its
+# reference", bullets "Analysis" and "Reading". Fixed on 2026-12-04, before any run of the arm
+# exists. The job also reads the pinned labels, partitions and zero-shot scores (data.yaml)
+# and the pilot's 30 kept runs by their pins in evaluate.yaml.
+
+arm: cpg_noref # the new arm (cpg_noref.yaml), read by the pins below (runs)
+pilot_arms: [zeroshot, b0, b1, cpg] # the pilot's arms, read as the pilot analysis read them (evaluate.yaml, arms and runs)
+views: [x0, rev] # the two test views that every arm scored (train.yaml, scoring.views)
+differences: [[cpg, cpg_noref], [cpg_noref, b1], [cpg_noref, b0]] # first minus second, fold by fold on the same participants, averaged over the 10 fold-runs: D = CPG − cpg_noref, E = cpg_noref − B1, and cpg_noref − B0
+bootstrap: # bullet "Analysis": the pilot analysis's rule (section "Intervals"); one draw serves every arm and both views
+  resamples: 10000 # as the pilot analysis's draws (pilot protocol, fixed settings "Intervals")
+  seed: 113 # the draws' own stream: runinfo.item_seed(113, "noref", "bootstrap"); a seed no other step uses
+  levels: [0.8, 0.95] # NumPy's linear percentiles, as in the pilot analysis
+reading: # bullet "Reading": on the point estimates of D and E, compared exactly
+  view: x0 # both differences are read on x0; on rev they are reported only
+  visible_at_least: 0.03 # a difference counts as visible from here, the pilot's own threshold (evaluate.yaml, rule.green_at_least)
+runs: {} # the 10 runs of cpg_noref, pinned once they have ended, each by its folder and the SHA-256 of its scores.parquet and of its run.json, as evaluate.yaml pins the pilot's (pilot analysis, section "Runs and pins")

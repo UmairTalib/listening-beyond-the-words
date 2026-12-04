@@ -35,6 +35,7 @@ from listening_beyond_words.config import (
     StandInStart,
     TimingSettings,
     TrainSettings,
+    ValidationSettings,
     canonical_sha256,
     load_arm,
     read_settings,
@@ -46,7 +47,7 @@ from listening_beyond_words.zeroshot import ZeroshotSettings
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs" / "pilot"
-FILES = ("train.yaml", "b0.yaml", "b1.yaml", "cpg.yaml", "zeroshot.yaml")
+FILES = ("train.yaml", "b0.yaml", "b1.yaml", "cpg.yaml", "cpg_noref.yaml", "zeroshot.yaml")
 ARMS = ("b0", "b1", "cpg")
 
 
@@ -207,7 +208,8 @@ def test_the_arms_differ_only_in_their_own_keys() -> None:
 
 
 def test_the_views_of_each_arm_go_x1_first_and_b0_trains_x0_only() -> None:
-    assert dict(ARM_VIEWS) == {"b0": ("x0",), "b1": ("x1", "x0", "x2"), "cpg": ("x1", "x0", "x2")}
+    three = ("x1", "x0", "x2")
+    assert dict(ARM_VIEWS) == {"b0": ("x0",), "b1": three, "cpg": three, "cpg_noref": three}
 
 
 def test_each_round_has_its_seed() -> None:
@@ -496,9 +498,14 @@ def test_the_resolver_refuses_zeroshot_yaml_setting_a_shared_key(folder: Path) -
 
 # (arm file, key, planted value or DROP, the message)
 ARM_REFUSALS = [
-    ("cpg", "arm", DROP, "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg'], not None"),
-    ("cpg", "arm", "b2", "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg'], not 'b2'"),
-    ("cpg", "arm", "zeroshot", "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg'], not 'zeroshot'"),
+    ("cpg", "arm", DROP, "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg', 'cpg_noref'], not None"),
+    ("cpg", "arm", "b2", "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg', 'cpg_noref'], not 'b2'"),
+    (
+        "cpg",
+        "arm",
+        "zeroshot",
+        "cpg.yaml: arm must be one of ['b0', 'b1', 'cpg', 'cpg_noref'], not 'zeroshot'",
+    ),
     ("cpg", "arm", "b1", "cpg.yaml holds arm 'b1': an arm file is named after its arm"),
     ("b0", "arm", "b1", "b0.yaml holds arm 'b1': an arm file is named after its arm"),
     ("cpg", "notes", "x", "cpg.yaml: missing keys [], unknown keys ['notes']"),
@@ -538,6 +545,122 @@ def test_load_arm_refuses_an_arm_file_that_breaks_its_arm(
 ) -> None:
     plant(folder, f"{arm}.yaml", key, value)
     with pytest.raises(StepError, match=f"^{re.escape(message)}"):
+        load_arm(folder / f"{arm}.yaml")
+
+
+# The second pilot's validation block (pilot follow-up checks, "The second pilot") ---------------
+
+PILOT2 = ROOT / "configs" / "pilot2"
+
+
+@pytest.fixture
+def folder2(tmp_path: Path) -> Path:
+    """A copy of the second pilot's training configs, as the repository holds them."""
+    for name in ("train.yaml", "b0.yaml", "cpg.yaml"):
+        shutil.copy(PILOT2 / name, tmp_path / name)
+    return tmp_path
+
+
+def test_only_the_second_pilots_train_yaml_holds_the_validation_block() -> None:
+    for arm in ARMS:
+        assert load_arm(CONFIGS / f"{arm}.yaml").shared.validation is None
+    for arm in ("b0", "cpg"):
+        second = load_arm(PILOT2 / f"{arm}.yaml").shared
+        assert second.validation == ValidationSettings(
+            share=0.15,
+            stream="validation",
+            checkpoints="epoch_end",
+            view="x0",
+            measure="auroc",
+            tie="earlier_epoch",
+        )
+        assert dataclasses.replace(second, validation=None) == SHARED
+
+
+# (key, planted value or DROP, the message)
+VALIDATION_REFUSALS = [
+    ("share", 0.0, "train.yaml: validation.share must be a float above 0 and below 1, not 0.0"),
+    ("share", 1.0, "train.yaml: validation.share must be a float above 0 and below 1, not 1.0"),
+    ("share", "0.15", "train.yaml: validation.share must be a float above 0 and below 1, not"),
+    ("stream", "bags", "train.yaml: validation.stream must be 'validation', not 'bags'"),
+    ("checkpoints", "best", "train.yaml: validation.checkpoints must be 'epoch_end', not 'best'"),
+    ("view", "rev", "train.yaml: validation.view must be 'x0', not 'rev'"),
+    ("measure", "loss", "train.yaml: validation.measure must be 'auroc', not 'loss'"),
+    ("tie", "later_epoch", "train.yaml: validation.tie must be 'earlier_epoch', not"),
+    ("notes", "x", "train.yaml: validation: missing keys [], unknown keys ['notes']"),
+    ("share", DROP, "train.yaml: validation: missing keys ['share'], unknown keys []"),
+]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    VALIDATION_REFUSALS,
+    ids=[f"{key}={value!r}" for key, value, _ in VALIDATION_REFUSALS],
+)
+def test_the_validation_block_is_read_with_every_key_and_value_checked(
+    folder2: Path, key: str, value: Any, message: str
+) -> None:
+    plant(folder2, "train.yaml", f"validation.{key}", value)
+    with pytest.raises(StepError, match=f"^{re.escape(message)}"):
+        load_arm(folder2 / "cpg.yaml")
+
+
+def test_a_validation_block_that_is_no_mapping_is_refused(folder2: Path) -> None:
+    plant(folder2, "train.yaml", "validation", "x0")
+    with pytest.raises(StepError, match=r"^train\.yaml: validation must be a mapping, not 'x0'"):
+        load_arm(folder2 / "b0.yaml")
+
+
+# The follow-up arm cpg_noref (pilot follow-up checks, "CPG without its reference") ----------------
+
+
+def test_load_arm_reads_cpg_noref_as_cpg_without_its_reference() -> None:
+    cpg, noref = load_arm(CONFIGS / "cpg.yaml"), load_arm(CONFIGS / "cpg_noref.yaml")
+    assert (noref.arm, noref.views, noref.lambda_g) == ("cpg_noref", ("x1", "x0", "x2"), 1.0)
+    assert noref.reference is False
+    assert all(load_arm(CONFIGS / f"{arm}.yaml").reference is True for arm in ARMS)
+    assert noref.shared == cpg.shared == SHARED
+    assert noref.resolved == {**cpg.resolved, "arm": "cpg_noref", "reference": "none"}
+    assert list(noref.resolved)[:4] == ["arm", "views", "lambda_g", "reference"]
+    assert noref.sha256 == canonical(noref.resolved) != cpg.sha256
+    # "none" is a word in YAML, not its null: the file says what the code reads.
+    assert read(CONFIGS / "cpg_noref.yaml")["reference"] == "none"
+
+
+# (key, planted value or DROP, the message)
+NOREF_REFUSALS = [
+    ("reference", DROP, "cpg_noref.yaml: missing keys ['reference'], unknown keys []"),
+    ("reference", "x1", "cpg_noref.yaml: reference must be 'none', not 'x1'"),
+    ("reference", "None", "cpg_noref.yaml: reference must be 'none', not 'None'"),
+    ("reference", None, "cpg_noref.yaml: reference must be 'none', not None"),
+    ("reference", False, "cpg_noref.yaml: reference must be 'none', not False"),
+    ("lambda_g", DROP, "cpg_noref.yaml: missing keys ['lambda_g'], unknown keys []"),
+    ("lambda_g", 0.0, "cpg_noref.yaml: lambda_g must be a float above 0, not 0.0"),
+    ("lambda_g", 1, "cpg_noref.yaml: lambda_g must be a float above 0, not 1"),
+    ("views", ["x0"], "cpg_noref.yaml: views must be ['x1', 'x0', 'x2'] for arm cpg_noref"),
+    ("arm", "cpg", "cpg_noref.yaml holds arm 'cpg': an arm file is named after its arm"),
+]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    NOREF_REFUSALS,
+    ids=[f"{key}={value!r}" for key, value, _ in NOREF_REFUSALS],
+)
+def test_load_arm_refuses_a_cpg_noref_file_that_breaks_its_arm(
+    folder: Path, key: str, value: Any, message: str
+) -> None:
+    plant(folder, "cpg_noref.yaml", key, value)
+    with pytest.raises(StepError, match=f"^{re.escape(message)}"):
+        load_arm(folder / "cpg_noref.yaml")
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_no_other_arm_may_leave_out_the_reference(folder: Path, arm: str) -> None:
+    plant(folder, f"{arm}.yaml", "reference", "none")
+    with pytest.raises(
+        StepError, match=f"^{arm}\\.yaml: missing keys \\[\\], unknown keys \\['reference'\\]$"
+    ):
         load_arm(folder / f"{arm}.yaml")
 
 
@@ -684,7 +807,7 @@ def test_load_arm_refuses_a_shared_setting_of_the_wrong_key_type_or_range(
     assert str(raised.value) == message
 
 
-@pytest.mark.parametrize("arm", ["b0", "b1"])
+@pytest.mark.parametrize("arm", ["b0", "b1", "cpg_noref"])
 def test_every_arm_reads_the_shared_settings_with_the_same_checks(folder: Path, arm: str) -> None:
     plant(folder, "train.yaml", "gain.softness", 0.0)
     with pytest.raises(StepError, match=r"^train\.yaml: gain\.softness must be a float above 0"):

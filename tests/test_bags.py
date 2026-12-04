@@ -28,12 +28,16 @@ from listening_beyond_words.bags import (
     NEGATIVE,
     POSITIVE,
     STREAM,
+    VALIDATION_STREAM,
     Bag,
     BagSampler,
     BagSettings,
     EpochPlan,
+    held_out_count,
+    held_out_people,
     stream_seed,
     training_people,
+    validation_seed,
 )
 from listening_beyond_words.config import SamplerSettings, load_arm
 from listening_beyond_words.partitions import make_partitions
@@ -614,3 +618,117 @@ def test_the_sampler_refuses_repeated_segments_a_negative_seed_and_epochs_from_0
         sampler.start_bags(0)
     with pytest.raises(ValueError, match="at least 1 epoch"):
         sampler.total_steps(0)
+
+
+# The second pilot's inner validation (pilot follow-up checks, "The second pilot") ---------------
+
+# Groups of label and gender and their sizes, given out of order: 0.15 of them is 1.05, 1.5,
+# 1.95 and 0.45, so they hold out 1, 2, 2 and 0.
+GROUP_SIZES = {(1, "male"): 7, (0, "female"): 10, (1, "female"): 13, (0, "male"): 3}
+
+
+def labels_of(sizes: dict[tuple[int, str], int]) -> pd.DataFrame:
+    """Labels and genders of fake participants from 9001, group after group."""
+    rows = []
+    session = 9001
+    for (label, gender), size in sizes.items():
+        for _ in range(size):
+            rows.append((session, label, gender))
+            session += 1
+    return pd.DataFrame(rows, columns=["session", "label", "gender"]).set_index("session")
+
+
+@pytest.mark.parametrize(
+    ("size", "count"),
+    [(0, 0), (3, 0), (4, 1), (10, 2), (23, 3), (30, 5), (37, 6), (40, 6)],
+)
+def test_a_groups_held_out_count_is_0_15_of_it_rounded_to_the_nearest_whole_number_halves_up(
+    size: int, count: int
+) -> None:
+    assert held_out_count(size, 0.15) == count  # 30: 4.5 gives 5, where round() would give 4
+
+
+@pytest.mark.parametrize(
+    ("size", "share"), [(-1, 0.15), (True, 0.15), (4, 0.0), (4, 1.0), (4, float("nan"))]
+)
+def test_the_held_out_count_refuses_values_outside_their_range(size: int, share: float) -> None:
+    with pytest.raises(ValueError, match=r"^(a group's size|the held-out share) must"):
+        held_out_count(size, share)
+
+
+def test_held_out_people_draws_within_each_group_of_label_and_gender_as_written() -> None:
+    labels = labels_of(GROUP_SIZES)
+    people = tuple(labels.index)
+    drawn = held_out_people(people, labels, 0.15, 5)
+    assert drawn.groups == {
+        "0_female": {"size": 10, "held_out": 2},
+        "0_male": {"size": 3, "held_out": 0},
+        "1_female": {"size": 13, "held_out": 2},
+        "1_male": {"size": 7, "held_out": 1},
+    }
+    assert drawn.sessions == tuple(sorted(drawn.sessions))
+    found = Counter(
+        (int(labels.loc[session, "label"]), str(labels.loc[session, "gender"]))
+        for session in drawn.sessions
+    )
+    assert found == {(0, "female"): 2, (1, "female"): 2, (1, "male"): 1}
+    # The draw as the docstring gives it: one generator, the groups in ascending order of
+    # label and gender, k of each group's n members (in ascending ID) without replacement.
+    rng = np.random.default_rng(5)
+    expected: list[int] = []
+    for key in sorted(GROUP_SIZES):
+        members = [
+            session
+            for session in sorted(people)
+            if (labels.loc[session, "label"], labels.loc[session, "gender"]) == key
+        ]
+        picked = rng.choice(len(members), size=held_out_count(len(members), 0.15), replace=False)
+        expected += [members[int(index)] for index in picked]
+    assert drawn.sessions == tuple(sorted(expected))
+
+
+def test_the_held_out_draw_follows_the_round_seed_the_fold_and_the_people_alone() -> None:
+    labels = labels_of(GROUP_SIZES)
+    people = tuple(labels.index)
+    seed = validation_seed(101, 3)
+    assert seed == item_seed(101, "validation", 3)
+    assert VALIDATION_STREAM == "validation"
+    assert seed != stream_seed(101, 3)  # a stream of its own, not the bags'
+    first = held_out_people(people, labels, 0.15, seed)
+    # The order of the people and of the label rows does not matter, and nothing else enters:
+    # B0 and CPG of a fold-run hold out the same participants.
+    shuffled = labels.sample(frac=1.0, random_state=1)
+    assert held_out_people(tuple(reversed(people)), shuffled, 0.15, seed) == first
+    assert held_out_people(people, labels, 0.15, validation_seed(101, 4)) != first
+    assert held_out_people(people, labels, 0.15, validation_seed(102, 3)) != first
+
+
+def test_held_out_people_refuses_people_without_a_label_or_with_a_wrong_value() -> None:
+    labels = labels_of(GROUP_SIZES)
+    people = tuple(labels.index)
+    with pytest.raises(StepError, match=r"^1 training participants have no label$"):
+        held_out_people((*people, 8999), labels, 0.15, 5)
+    with pytest.raises(StepError, match=r"^a training participant is listed twice$"):
+        held_out_people((*people, people[0]), labels, 0.15, 5)
+    wrong = labels.copy()
+    wrong.loc[people[0], "label"] = 2
+    with pytest.raises(StepError, match=r"^a training participant's label must be 1 or 0"):
+        held_out_people(people, wrong, 0.15, 5)
+    wrong = labels.astype({"gender": object})
+    wrong.loc[people[0], "gender"] = None
+    with pytest.raises(StepError, match=r"^a training participant's gender must be a word"):
+        held_out_people(people, wrong, 0.15, 5)
+    with pytest.raises(ValueError, match=r"^the seed must be a whole number of at least 0"):
+        held_out_people(people, labels, 0.15, -1)
+
+
+def test_held_out_people_round_a_half_up_where_rounding_to_even_would_go_down() -> None:
+    # 0.15 of 30 is 4.5 and of 70 is 10.5: halves up give 5 and 11, where Python's round()
+    # would give 4 and 10.
+    labels = labels_of({(0, "female"): 30, (1, "male"): 70})
+    drawn = held_out_people(tuple(labels.index), labels, 0.15, 7)
+    assert drawn.groups == {
+        "0_female": {"size": 30, "held_out": 5},
+        "1_male": {"size": 70, "held_out": 11},
+    }
+    assert len(drawn.sessions) == 16

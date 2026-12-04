@@ -31,8 +31,10 @@ import shutil
 import subprocess
 import sys
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -45,7 +47,13 @@ import yaml
 
 import wordcheck_fakes
 from listening_beyond_words import evaluation, scoring, training, voxtral
-from listening_beyond_words.bags import BagSampler, BagSettings, stream_seed, training_people
+from listening_beyond_words.bags import (
+    BagSampler,
+    BagSettings,
+    held_out_people,
+    stream_seed,
+    training_people,
+)
 from listening_beyond_words.cache import NUMERICS
 from listening_beyond_words.clips import MANIFEST_COLUMNS, load_pinned_labels, write_view
 from listening_beyond_words.config import load_arm
@@ -212,7 +220,7 @@ def write_training(workspace: WordcheckWorkspace, mode: str = MODE, **changes: A
             target = target[block]
         target[key] = value
     (folder / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    for arm in ("b0", "b1", "cpg"):
+    for arm in ("b0", "b1", "cpg", "cpg_noref"):
         shutil.copyfile(CONFIGS / f"{arm}.yaml", folder / f"{arm}.yaml")
 
 
@@ -380,8 +388,14 @@ def make_training_workspace(folder: Path) -> WordcheckWorkspace:
     return workspace
 
 
-def run_dir(workspace: WordcheckWorkspace, arm: str, round_number: int = 1, fold: int = 1) -> Path:
-    return workspace.root / "runs" / "pilot" / f"pilot-{arm}-r{round_number}-f{fold}-{STAMP}"
+def run_dir(
+    workspace: WordcheckWorkspace,
+    arm: str,
+    round_number: int = 1,
+    fold: int = 1,
+    study: str = "pilot",
+) -> Path:
+    return workspace.root / "runs" / study / f"{study}-{arm}-r{round_number}-f{fold}-{STAMP}"
 
 
 def timing_dir(workspace: WordcheckWorkspace, job: str = JOB) -> Path:
@@ -402,7 +416,9 @@ def patch_train(
     monkeypatch.setattr(
         module,
         "run_name",
-        lambda arm, round_number, fold: f"pilot-{arm}-r{round_number}-f{fold}-{STAMP}",
+        lambda arm, round_number, fold, study="pilot": (
+            f"{study}-{arm}-r{round_number}-f{fold}-{STAMP}"
+        ),
     )
     real_build, real_load = training.build_trainable, training.load_for_scoring
 
@@ -544,7 +560,8 @@ def logged(
         return real_step(*args)
 
     def score(*args: Any, **kwargs: Any) -> Any:
-        calls.setdefault("scoring", []).append((args, kwargs))
+        # The model itself is not kept, so that no test holds it beyond its scoring.
+        calls.setdefault("scoring", []).append((("the scoring model", *args[1:]), kwargs))
         return real_score(*args, **kwargs)
 
     monkeypatch.setattr(module, "train_step", step)
@@ -728,18 +745,20 @@ def workspace(built: WordcheckWorkspace, tmp_path: Path) -> WordcheckWorkspace:
 def finished(
     built: WordcheckWorkspace, tmp_path_factory: pytest.TempPathFactory
 ) -> dict[str, Finished]:
-    """B0, B1 and CPG of round 1, fold 1, each run to its end on its own copy of the workspace.
+    """B0, B1, CPG and cpg_noref of round 1, fold 1, each run to its end on its own copy of the
+    workspace.
 
-    B1's round 1 is no first run: it needs a checkout at a release tag.
+    B1's round 1 is no first run, nor is any run of cpg_noref: they need a checkout at a
+    release tag.
     """
     return {
         arm: finish(
             copy_workspace(built, tmp_path_factory.mktemp(arm)),
             arm,
-            git=RELEASED if arm == "b1" else CLEAN,
+            git=RELEASED if arm in ("b1", "cpg_noref") else CLEAN,
             prepare=logged,
         )
-        for arm in ("b0", "b1", "cpg")
+        for arm in ("b0", "b1", "cpg", "cpg_noref")
     }
 
 
@@ -758,7 +777,7 @@ def timed(built: WordcheckWorkspace, tmp_path_factory: pytest.TempPathFactory) -
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("arm", ["b0", "b1", "cpg"])
+@pytest.mark.parametrize("arm", ["b0", "b1", "cpg", "cpg_noref"])
 def test_each_arm_trains_two_epochs_then_scores_its_test_fold_and_ends_done(
     finished: dict[str, Finished], arm: str
 ) -> None:
@@ -811,7 +830,7 @@ def test_each_arm_trains_two_epochs_then_scores_its_test_fold_and_ends_done(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("arm", ["b0", "b1", "cpg"])
+@pytest.mark.parametrize("arm", ["b0", "b1", "cpg", "cpg_noref"])
 def test_each_run_scores_every_test_segment_of_x0_and_rev_once_and_no_training_person(
     finished: dict[str, Finished], arm: str
 ) -> None:
@@ -843,12 +862,13 @@ def test_the_three_arms_of_a_fold_run_train_the_same_bags_from_the_same_start(
     finished: dict[str, Finished], built: WordcheckWorkspace
 ) -> None:
     steps = {arm: run.calls["steps"] for arm, run in finished.items()}
-    assert steps["b0"] == steps["b1"] == steps["cpg"]
+    assert steps["b0"] == steps["b1"] == steps["cpg"] == steps["cpg_noref"]
     assert [number for number, _, _ in steps["cpg"]] == list(range(16))
     starts = {run.info["model"]["trainable"]["start_sha256"] for run in finished.values()}
     assert len(starts) == 1  # the same LoRA values, from the fold-run's torch seed
     seeds = [run.info["seeds"] for run in finished.values()]
-    assert seeds[0] == seeds[1] == seeds[2]
+    assert len(seeds) == 4
+    assert all(seed == seeds[0] for seed in seeds)
     training_people = round_sessions(built, 1) - fold_sessions(built, 1, 1)
     labels = pd.read_parquet(built.root / built.config["labels"]["run"] / "labels.parquet")
     manifest = cache_manifest(built, "x0")
@@ -1051,7 +1071,8 @@ def test_each_metrics_line_holds_its_arms_keys_its_loss_and_the_statistics_of_th
         for line in lines:  # the loss holds the gain at the step's λG
             expected = line["ce_part"] + line["lambda_g"] * line["hinge"]
             assert line["loss"] == pytest.approx(expected, rel=1e-6, abs=1e-9)
-        ramp = [0.0, 0.25, 0.5, 0.75, 1.0] if arm == "cpg" else [0.0] * 5  # T 16: a ramp of 4
+        ramped = arm in ("cpg", "cpg_noref")  # B1's λG stays 0
+        ramp = [0.0, 0.25, 0.5, 0.75, 1.0] if ramped else [0.0] * 5  # T 16: a ramp of 4
         assert [line["lambda_g"] for line in lines[:5]] == ramp
         assert all(line["hinge"] > 0 for line in lines)
         for view, mean in (("0", "z0_bar_mean"), ("1", "z1_bar_mean")):
@@ -1061,6 +1082,45 @@ def test_each_metrics_line_holds_its_arms_keys_its_loss_and_the_statistics_of_th
                     0.9 * before[f"mu{view}"] + 0.1 * before[mean], rel=1e-12, abs=1e-15
                 )
             assert len({line[f"mu{view}"] for line in lines}) > 1
+
+
+@pytest.mark.slow
+def test_a_cpg_noref_run_records_its_reference_and_gets_the_verdict_of_check_f1_alone(
+    finished: dict[str, Finished],
+) -> None:
+    run, cpg = finished["cpg_noref"], finished["cpg"]
+    info = run.info
+    folder = configs_of(run.workspace)
+    assert info["config"]["file"] == str(folder / "cpg_noref.yaml")
+    assert info["config"]["resolved"] == load_arm(folder / "cpg_noref.yaml").resolved
+    assert info["config"]["resolved"]["reference"] == "none"
+    assert "reference" not in cpg.info["config"]["resolved"]
+    # Everything but the arm and its reference is CPG's: the shared settings, the seeds and
+    # the bags (test_the_three_arms_of_a_fold_run_train_the_same_bags_from_the_same_start).
+    own = ("arm", "reference")
+    assert {k: v for k, v in info["config"]["resolved"].items() if k not in own} == {
+        k: v for k, v in cpg.info["config"]["resolved"].items() if k != "arm"
+    }
+    # The gain-alive share is reported and not judged; no rule and no F5 read it.
+    assert info["results"]["rule_readings"] == {
+        "reads_f2": False,
+        "reads_rules": False,
+        "reads_f5": False,
+        **UNPLACED,
+    }
+    alive = info["results"]["rules"]["alive"]
+    assert alive["share"] is not None
+    assert alive["bags"] > 0
+    assert "f2_passes" not in alive
+    assert "margin_if_read" not in alive
+    assert "fires" not in info["results"]["rules"]["falling"]
+    assert info["results"]["rules"]["f1"]["passes"] is True
+    assert "(check F2 reads CPG runs only)" in run.err
+    # The two arms see the same bags from the same start, so their first step's CE on x0 is
+    # the same; their gains part once λG is above 0 and a bag's words lean the right way.
+    lines, cpg_lines = metric_lines(run.run), metric_lines(cpg.run)
+    assert lines[0]["ce_x0"] == cpg_lines[0]["ce_x0"]
+    assert [line["hinge"] for line in lines] != [line["hinge"] for line in cpg_lines]
 
 
 @pytest.mark.slow
@@ -1326,7 +1386,7 @@ def run_texts(run: Finished) -> str:
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("arm", ["b0", "b1", "cpg"])
+@pytest.mark.parametrize("arm", ["b0", "b1", "cpg", "cpg_noref"])
 def test_only_aggregates_leave_a_run_and_its_metrics_hold_no_id(
     finished: dict[str, Finished], arm: str
 ) -> None:
@@ -1444,7 +1504,8 @@ def test_the_analysis_job_reads_each_finished_run_as_a_kept_run_with_its_test_fo
         "b1": "the newest release tag of its clone, v0.1.0",
         "cpg": "the first runs' commit ccccccc",
     }
-    for arm, run in finished.items():
+    for arm in counts_by:  # the pilot's arms; cpg_noref's runs have an analysis of their own
+        run = finished[arm]
         assert run.ended == "done", run.out
         workspace = Workspace(run.workspace.root)
         config = run.workspace.config
@@ -1662,9 +1723,14 @@ def test_the_rules_read_every_cpg_run_for_check_f2_and_cpg_round_1_fold_1_for_th
     for round_number, fold in ((1, 2), (2, 1)):
         assert module.rule_readings("cpg", round_number, fold) == f2_only
         assert module.rule_readings("cpg", round_number, fold, earlier, segments=8) == f2_only
-    for arm in ("b0", "b1"):
+    for arm in ("b0", "b1", "cpg_noref"):
         for round_number, fold in ((1, 1), (2, 3)):
             assert module.rule_readings(arm, round_number, fold, earlier, segments=8) == none
+    # The second pilot reads F2 on CPG and nothing else, even on round 1, fold 1, and needs
+    # no record of earlier runs for it.
+    for round_number, fold in ((1, 1), (2, 3)):
+        assert module.rule_readings("cpg", round_number, fold, study="pilot2") == f2_only
+        assert module.rule_readings("b0", round_number, fold, study="pilot2") == none
 
 
 def test_the_rules_run_is_the_done_clean_run_that_read_them_not_merely_the_first_to_finish(
@@ -1983,7 +2049,9 @@ def patch_guards(module: ModuleType, monkeypatch: pytest.MonkeyPatch, git: dict[
     monkeypatch.setattr(
         module,
         "run_name",
-        lambda arm, round_number, fold: f"pilot-{arm}-r{round_number}-f{fold}-{STAMP}",
+        lambda arm, round_number, fold, study="pilot": (
+            f"{study}-{arm}-r{round_number}-f{fold}-{STAMP}"
+        ),
     )
     monkeypatch.setenv("SLURM_JOB_ID", JOB)
 
@@ -2083,7 +2151,7 @@ def test_the_job_refuses_an_arm_file_outside_the_checkouts_configs(
     patch_guards(module, monkeypatch, git)
     args = ["--config", str(outside / "cpg.yaml"), "--round", "1", "--fold", "1"]
     line = refused(module, monkeypatch, capsys, args)
-    assert line.startswith(f"FAILED: StepError: the arm file must be {CONFIGS}/<arm>.yaml in")
+    assert line.startswith(f"FAILED: StepError: the arm file must be {CONFIGS}/<arm>.yaml or")
     assert not (Path(os.environ["LBW_WORKSPACE"]) / "runs").exists()  # refused before its folder
     # A symbolic link in the checkout's folder that points outside it is refused too.
     monkeypatch.setattr(module, "CONFIGS", tmp_path / "checkout")
@@ -2549,3 +2617,511 @@ def test_the_jobs_hand_over_from_training_to_scoring_fits_on_the_gpu(
     # What this test judges: the hand-over fits, and every test clip gets its z.
     assert list(table["segment"]) == test["x0"] + test["rev"]
     assert list(table["view"]) == ["x0"] * 8 + ["rev"] * 8
+
+
+# The second pilot (docs/pilot_followup.md, section "The second pilot") -------------------------
+
+PILOT2_CONFIGS = REPO / "configs" / "pilot2"
+GROUPS = ("0_female", "0_male", "1_female", "1_male")
+
+
+def pilot2_configs_of(workspace: WordcheckWorkspace) -> Path:
+    """The second pilot's arm files and train.yaml, in a folder of their own."""
+    return workspace.config_path.parent / "configs2"
+
+
+def write_pilot2(workspace: WordcheckWorkspace) -> Path:
+    """The repository's second-pilot train.yaml and arm files, with the tests' epochs and mode."""
+    folder = pilot2_configs_of(workspace)
+    folder.mkdir(exist_ok=True)
+    config = yaml.safe_load((PILOT2_CONFIGS / "train.yaml").read_text(encoding="utf-8"))
+    config["epochs"] = EPOCHS
+    config["rules"]["alive"]["epochs"] = [1, 2]
+    config["timing"]["steps_per_mode"] = STEPS_PER_MODE
+    config["precision"]["deterministic"] = MODE
+    # 12 of the 16 training participants train here, which gives 6 steps per epoch: the
+    # running statistics start from the bags of the first 4 steps, not of 8.
+    config["gain"]["start_steps"] = 4
+    (folder / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    for arm in ("b0", "cpg"):
+        shutil.copyfile(PILOT2_CONFIGS / f"{arm}.yaml", folder / f"{arm}.yaml")
+    return folder
+
+
+def finish_pilot2(
+    workspace: WordcheckWorkspace,
+    arm: str,
+    round_number: int = 1,
+    fold: int = 1,
+    prepare: Callable[[ModuleType, pytest.MonkeyPatch, dict[str, list[Any]]], None] | None = None,
+) -> Finished:
+    """A run of the second pilot to its end, from a checkout at a release tag."""
+    folder = write_pilot2(workspace)
+    out, err = io.StringIO(), io.StringIO()
+    calls: dict[str, list[Any]] = {}
+    ended = "done"
+    with pytest.MonkeyPatch.context() as monkeypatch, kept_state():
+        module = load_script("train")
+        if prepare is not None:
+            prepare(module, monkeypatch, calls)
+        monkeypatch.setattr(module, "PILOT2_CONFIGS", folder)
+        args = [
+            "train.py",
+            "--config",
+            str(folder / f"{arm}.yaml"),
+            "--round",
+            str(round_number),
+            "--fold",
+            str(fold),
+        ]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                run_train(workspace, monkeypatch, args, module=module, git=RELEASED)
+            except SystemExit:
+                ended = "failed"
+    run = run_dir(workspace, arm, round_number, fold, study="pilot2")
+    return Finished(workspace, run, out.getvalue(), err.getvalue(), ended, calls)
+
+
+def logged_labels(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, calls: dict[str, list[Any]]
+) -> None:
+    """As ``logged``, the sessions of the label table that set-up and scoring receive, and how
+    many earlier scoring models are still alive when each epoch's scoring starts."""
+    logged(module, monkeypatch, calls)
+    real_set_up, real_score = module.set_up, module.score
+    models: list[weakref.ref[Any]] = []
+    real_load, real_fold = training.load_for_scoring, module.score_fold
+
+    def load(snapshot: Path, folder: Path, device: str = "cuda") -> Any:
+        loaded = real_load(snapshot, folder, device=device)
+        models.append(weakref.ref(loaded.model))
+        return loaded
+
+    def score_fold(*args: Any, **kwargs: Any) -> Any:
+        calls.setdefault("alive_before", []).append(sum(ref() is not None for ref in models))
+        calls.setdefault("scored_with", []).append(Path(args[1]).name)  # the weights' folder
+        return real_fold(*args, **kwargs)
+
+    real_save = module.save_epoch
+
+    def save_epoch(run: Any, setup: Any, epoch: int) -> None:
+        # The step at which each epoch's weights are saved: after all of its steps.
+        calls.setdefault("saved_at", []).append((epoch, setup.optimiser.schedule.last_epoch))
+        real_save(run, setup, epoch)
+
+    monkeypatch.setattr(training, "load_for_scoring", load)  # patch_train wraps this one
+    monkeypatch.setattr(module, "score_fold", score_fold)
+    monkeypatch.setattr(module, "save_epoch", save_epoch)
+
+    def set_up(run: Any, pins: Any) -> Any:
+        calls.setdefault("labels", []).append(set(map(int, pins.labels.index)))
+        return real_set_up(run, pins)
+
+    def score(run: Any, pins: Any, setup: Any, state: Any) -> Any:
+        calls.setdefault("labels", []).append(set(map(int, pins.labels.index)))
+        return real_score(run, pins, setup, state)
+
+    monkeypatch.setattr(module, "set_up", set_up)
+    monkeypatch.setattr(module, "score", score)
+
+
+@pytest.fixture(scope="module")
+def finished2(
+    built: WordcheckWorkspace, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Finished]:
+    """B0 and CPG of the second pilot's round 1, fold 1, each on its own copy of the workspace."""
+    return {
+        arm: finish_pilot2(
+            copy_workspace(built, tmp_path_factory.mktemp(f"pilot2-{arm}")),
+            arm,
+            prepare=logged_labels,
+        )
+        for arm in ("b0", "cpg")
+    }
+
+
+def expected_held_out(workspace: WordcheckWorkspace, fold: int = 1) -> set[int]:
+    """The held-out participants of round 1's fold-run, drawn as the rules page says."""
+    labels = load_pinned_labels(Workspace(workspace.root), workspace.config)
+    pin = workspace.config["partitions"]
+    partitions = pd.read_parquet(workspace.root / pin["run"] / "partitions.parquet")
+    people = training_people(partitions, 1, fold)
+    seed = item_seed(101, "validation", fold)
+    return set(held_out_people(people, labels, 0.15, seed).sessions)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("arm", ["b0", "cpg"])
+def test_a_second_pilot_run_holds_out_people_who_never_train_and_scores_every_epoch(
+    finished2: dict[str, Finished], arm: str
+) -> None:
+    run = finished2[arm]
+    assert run.ended == "done", run.out
+    info = run.info
+    assert (info["study"], info["arm"]) == ("pilot2", arm)
+    assert info["run_id"] == f"pilot2-{arm}-r1-f1-{STAMP}"
+    assert info["config"]["resolved"]["validation"]["share"] == 0.15
+    assert sorted(path.name for path in run.run.iterdir()) == [
+        "adapter-epoch1",
+        "adapter-epoch2",
+        "metrics.jsonl",
+        "run.json",
+        "run.log",
+        "scores-epoch1.parquet",
+        "scores-epoch2.parquet",
+        "scores.parquet",
+        "validation-epoch1.parquet",
+        "validation-epoch2.parquet",
+    ]
+    # One of the four training participants of each group of label and gender is held out
+    # (0.15 times 4 is 0.6, which rounds to 1); they never train, and all others do.
+    held = expected_held_out(run.workspace)
+    validation = info["results"]["validation"]
+    assert (validation["held_out"], validation["positive"], validation["negative"]) == (4, 2, 2)
+    assert validation["groups"] == {group: {"size": 4, "held_out": 1} for group in GROUPS}
+    assert info["seeds"]["validation"] == {
+        "stream": 'runinfo.item_seed(101, "validation", 1)',
+        "seed": item_seed(101, "validation", 1),
+    }
+    trained = {session for _, _, bags in run.calls["steps"] for session, _, _ in bags}
+    assert len(held) == 4
+    assert trained == round_sessions(run.workspace, 1) - fold_sessions(run.workspace, 1, 1) - held
+    # Each saved epoch scores the test fold on x0 and rev and the held-out people on x0; the
+    # held-out AUROC is recomputed here from the stored scores and the pinned labels.
+    test = fold_sessions(run.workspace, 1, 1)
+    labels = load_pinned_labels(Workspace(run.workspace.root), run.workspace.config)["label"]
+    aurocs = {}
+    for epoch in (1, 2):
+        held_table = pd.read_parquet(run.run / f"validation-epoch{epoch}.parquet")
+        test_table = pd.read_parquet(run.run / f"scores-epoch{epoch}.parquet")
+        assert tuple(held_table.columns) == tuple(test_table.columns) == SCORE_COLUMNS
+        assert set(held_table["session"]) == held
+        assert set(held_table["view"]) == {"x0"}
+        assert set(test_table["session"]) == test
+        assert list(test_table["view"].unique()) == ["x0", "rev"]
+        auroc = evaluation.fold_auroc(
+            evaluation.person_scores(held_table, "x0"), labels.loc[sorted(held)]
+        )
+        record = validation["epochs"][str(epoch)]
+        assert record["auroc_exact"] == [auroc.numerator, auroc.denominator]
+        assert record["auroc"] == float(auroc)
+        for name in (f"scores-epoch{epoch}.parquet", f"validation-epoch{epoch}.parquet"):
+            assert info["outputs"][name] == sha256_file(run.run / name)
+        saved = f"adapter-epoch{epoch}/adapter_model.safetensors"
+        assert info["outputs"][saved] == sha256_file(run.run / saved)
+        assert info["model"]["saved_sha256"][str(epoch)] == info["outputs"][saved]
+        aurocs[epoch] = auroc
+    best = max(aurocs.values())
+    chosen = min(epoch for epoch, value in aurocs.items() if value == best)
+    assert validation["chosen_epoch"] == chosen
+    scores = (run.run / "scores.parquet").read_bytes()
+    assert scores == (run.run / f"scores-epoch{chosen}.parquet").read_bytes()
+    assert info["outputs"]["scores.parquet"] == sha256_file(run.run / "scores.parquet")
+    assert info["results"]["z"] == validation["epochs"][str(chosen)]["z"]  # the chosen epoch's
+    assert info["model"]["saved_sha256"]["1"] != info["model"]["saved_sha256"]["2"]
+    assert "adapter_sha256" not in info["model"]
+    assert f"stopping point: epoch {chosen}, the highest held-out AUROC" in run.err
+
+
+@pytest.mark.slow
+def test_the_second_pilots_arms_hold_out_the_same_people_and_train_the_same_bags(
+    finished2: dict[str, Finished],
+) -> None:
+    b0, cpg = finished2["b0"], finished2["cpg"]
+    assert b0.calls["steps"] == cpg.calls["steps"]
+    kept = ("share", "held_out", "positive", "negative", "groups")
+    first, second = (run.info["results"]["validation"] for run in (b0, cpg))
+    assert {key: first[key] for key in kept} == {key: second[key] for key in kept}
+    assert b0.info["seeds"] == cpg.info["seeds"]
+
+
+@pytest.mark.slow
+def test_the_second_pilot_reads_check_f2_on_cpg_and_no_rule(finished2: dict[str, Finished]) -> None:
+    for arm, run in finished2.items():
+        results = run.info["results"]
+        assert results["rule_readings"] == {
+            "reads_f2": arm == "cpg",
+            "reads_rules": False,
+            "reads_f5": False,
+            **UNPLACED,
+        }
+        assert "fires" not in results["rules"]["falling"]
+        if arm == "cpg":
+            assert "f2_passes" in results["rules"]["alive"]
+            assert "margin_if_read" not in results["rules"]["alive"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("arm", ["b0", "cpg"])
+def test_only_aggregates_leave_a_second_pilot_run(finished2: dict[str, Finished], arm: str) -> None:
+    run = finished2[arm]
+    assert_only_aggregates_leave(run.run / "run.json", run.streams)
+    assert session_ids_in(run_texts(run), round_sessions(run.workspace, 1)) == []
+
+
+def test_the_stopping_point_is_the_highest_held_out_auroc_and_the_earliest_of_a_tie() -> None:
+    module = load_script("train")
+    third, half = Fraction(1, 3), Fraction(1, 2)
+    assert module.stopping_point({1: third, 2: half, 3: third}) == 2
+    assert module.stopping_point({1: half, 2: third, 3: half}) == 1
+    assert module.stopping_point({1: third, 2: half, 3: half}) == 2
+    assert module.stopping_point({3: half, 2: half}) == 2
+    with pytest.raises(ValueError, match="at least one scored epoch"):
+        module.stopping_point({})
+
+
+def test_the_second_pilot_needs_its_validation_block_and_has_no_timing_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, tmp_path: Path
+) -> None:
+    module = load_script("train")
+    patch_guards(module, monkeypatch, RELEASED)
+    monkeypatch.setattr(module, "PILOT2_CONFIGS", PILOT2_CONFIGS)
+    args = ["--config", str(PILOT2_CONFIGS / "cpg.yaml"), "--round", "1", "--fold", "1"]
+    line = refused(module, monkeypatch, capsys, [*args, "--timing"])
+    assert "the second pilot has no timing run" in line
+    # A second-pilot folder whose train.yaml lacks the block, and a first-pilot folder whose
+    # train.yaml holds it: both are refused before the run's folder exists.
+    for name, source, block in (("pilot2", PILOT2_CONFIGS, False), ("pilot", CONFIGS, True)):
+        folder = tmp_path / name
+        folder.mkdir()
+        config = yaml.safe_load((source / "train.yaml").read_text(encoding="utf-8"))
+        if block:
+            pilot2 = yaml.safe_load((PILOT2_CONFIGS / "train.yaml").read_text(encoding="utf-8"))
+            config["validation"] = pilot2["validation"]
+        else:
+            del config["validation"]
+        (folder / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False), "utf-8")
+        shutil.copyfile(source / "cpg.yaml", folder / "cpg.yaml")
+        monkeypatch.setattr(module, "PILOT2_CONFIGS" if name == "pilot2" else "CONFIGS", folder)
+        args = ["--config", str(folder / "cpg.yaml"), "--round", "1", "--fold", "1"]
+        line = refused(module, monkeypatch, capsys, args)
+        assert "the second pilot's train.yaml, and only it, holds the validation block" in line
+    assert not (Path(os.environ["LBW_WORKSPACE"]) / "runs").exists()
+
+
+def test_a_second_pilot_run_is_named_and_filed_by_its_own_study() -> None:
+    module = load_script("train")
+    assert re.fullmatch(r"pilot2-cpg-r2-f5-\d{8}-\d{6}", module.run_name("cpg", 2, 5, "pilot2"))
+    assert re.fullmatch(r"pilot-b0-r1-f1-\d{8}-\d{6}", module.run_name("b0", 1, 1))
+    assert module.check_config_folder(REPO / "configs" / "pilot" / "cpg.yaml") == "pilot"
+    assert module.check_config_folder(PILOT2_CONFIGS / "cpg.yaml") == "pilot2"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("arm", ["b0", "cpg"])
+def test_the_second_pilots_job_keeps_no_test_label(
+    finished2: dict[str, Finished], arm: str
+) -> None:
+    run = finished2[arm]
+    training = round_sessions(run.workspace, 1) - fold_sessions(run.workspace, 1, 1)
+    assert run.calls["labels"] == [training, training]  # at set-up and at scoring
+    assert not fold_sessions(run.workspace, 1, 1) & set().union(*run.calls["labels"])
+
+
+@pytest.mark.slow
+def test_the_second_pilots_statistics_start_from_the_bags_of_the_participants_who_train(
+    built: WordcheckWorkspace, tmp_path: Path
+) -> None:
+    workspace = copy_workspace(built, tmp_path)
+
+    def stop_after_the_start(
+        module: ModuleType, monkeypatch: pytest.MonkeyPatch, calls: dict[str, list[Any]]
+    ) -> None:
+        def stop(*_args: Any) -> None:
+            raise module.StepError("stopped by the test once the statistics started")
+
+        monkeypatch.setattr(module, "make_optimiser", stop)
+
+    run = finish_pilot2(workspace, "cpg", prepare=stop_after_the_start)
+    assert run.info["error"]["message"] == "stopped by the test once the statistics started"
+    arm = load_arm(pilot2_configs_of(workspace) / "cpg.yaml")
+    held = expected_held_out(workspace)
+    partitions = pd.read_parquet(
+        workspace.root / workspace.config["partitions"]["run"] / "partitions.parquet"
+    )
+    labels = pd.read_parquet(workspace.root / workspace.config["labels"]["run"] / "labels.parquet")
+    manifest = cache_manifest(workspace, "x0")
+    scores = pd.read_parquet(workspace.root / ZEROSHOT_RUN / "scores.parquet")
+    z = {(row.view, row.segment): row.z for row in scores.itertuples(index=False)}
+
+    def start_of(people: list[int]) -> tuple[int, dict[str, float]]:
+        sampler = BagSampler(
+            manifest.loc[manifest["session"].isin(people), ["segment", "session"]],
+            {session: int(labels.loc[session, "label"]) for session in people},
+            BagSettings.from_config(workspace.config),
+            arm.shared.sampler,
+            stream_seed(101, 1),
+        )
+        bags = sampler.start_bags(arm.shared.gain.start_steps)
+        means = {
+            view: float(
+                np.mean([np.mean([z[(view, segment)] for segment in bag.segments]) for bag in bags])
+            )
+            for view in ("x0", "x1")
+        }
+        return sampler.total_steps(arm.shared.epochs), means
+
+    everyone = list(training_people(partitions, 1, 1))
+    total, means = start_of([session for session in everyone if session not in held])
+    assert run.info["results"]["steps"]["total"] == total
+    recorded = run.info["results"]["start_stats"]
+    for view in ("x0", "x1"):
+        assert recorded[view]["mu"] == pytest.approx(means[view], rel=1e-12)
+    # With the held-out participants kept, T or the start would differ: the test can fail.
+    other_total, other_means = start_of(everyone)
+    assert (other_total, other_means) != (total, means)
+
+
+@pytest.mark.slow
+def test_the_second_pilots_log_says_it_reads_no_rule(finished2: dict[str, Finished]) -> None:
+    for arm, run in finished2.items():
+        assert "(the second pilot reads no rule)" in run.err
+        assert "CPG's round 1, fold 1 only" not in run.err
+        if arm == "cpg":
+            assert "check F5 stands as the first pilot read it" in run.err
+
+
+def test_a_second_pilot_run_needs_a_release_tag_whatever_its_arm_round_and_fold() -> None:
+    module = load_script("train")
+    untagged = {**CLEAN, "release_tags": [], "tags": []}
+    for arm, round_number, fold in (("b0", 1, 3), ("cpg", 1, 1)):
+        assert "one of the first runs" in module.release_guard(untagged, arm, round_number, fold)
+        with pytest.raises(module.StepError, match=r"^no v0\.1\.\* tag exists yet"):
+            module.release_guard(untagged, arm, round_number, fold, "pilot2")
+    with pytest.raises(module.StepError, match=r"^no v0\.1\.\* tag exists yet"):
+        module.release_guard(untagged, "cpg_noref", 1, 1)
+
+
+def test_the_second_pilot_trains_b0_and_cpg_only_and_no_follow_up_run_is_dirty(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, tmp_path: Path
+) -> None:
+    module = load_script("train")
+    patch_guards(module, monkeypatch, RELEASED)
+    folder = tmp_path / "pilot2"
+    folder.mkdir()
+    shutil.copyfile(PILOT2_CONFIGS / "train.yaml", folder / "train.yaml")
+    b1 = yaml.safe_load((CONFIGS / "b1.yaml").read_text(encoding="utf-8"))
+    (folder / "b1.yaml").write_text(yaml.safe_dump(b1, sort_keys=False), "utf-8")
+    shutil.copyfile(PILOT2_CONFIGS / "cpg.yaml", folder / "cpg.yaml")
+    monkeypatch.setattr(module, "PILOT2_CONFIGS", folder)
+    args = ["--config", str(folder / "b1.yaml"), "--round", "1", "--fold", "1"]
+    assert "the second pilot trains b0 and cpg only, not b1" in refused(
+        module, monkeypatch, capsys, args
+    )
+    args = ["--config", str(folder / "cpg.yaml"), "--round", "1", "--fold", "1", "--allow-dirty"]
+    assert "--allow-dirty is for the first pilot's debugging only" in refused(
+        module, monkeypatch, capsys, args
+    )
+    args = repository_args("cpg_noref", 1, 2, "--allow-dirty")
+    assert "--allow-dirty is for the first pilot's debugging only" in refused(
+        module, monkeypatch, capsys, args
+    )
+    assert not (Path(os.environ["LBW_WORKSPACE"]) / "runs").exists()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("arm", ["b0", "cpg"])
+def test_each_epochs_scoring_model_is_gone_before_the_next_one_loads(
+    finished2: dict[str, Finished], arm: str
+) -> None:
+    assert finished2[arm].calls["alive_before"] == [0] * EPOCHS
+
+
+def only_negatives_held_out(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, calls: dict[str, list[Any]]
+) -> None:
+    """The held-out draw, with its positive participants dropped."""
+    real = module.held_out_people
+
+    def drawn(people: Any, labels: pd.DataFrame, share: float, seed: int) -> Any:
+        found = real(people, labels, share, seed)
+        negative = tuple(s for s in found.sessions if int(labels.loc[s, "label"]) == 0)
+        return dataclasses.replace(found, sessions=negative)
+
+    monkeypatch.setattr(module, "held_out_people", drawn)
+
+
+@pytest.mark.slow
+def test_a_held_out_draw_without_both_classes_stops_the_run_before_the_model_is_built(
+    built: WordcheckWorkspace, tmp_path: Path
+) -> None:
+    run = finish_pilot2(copy_workspace(built, tmp_path), "b0", prepare=only_negatives_held_out)
+    assert run.ended == "failed"
+    assert run.info["error"]["message"].endswith(
+        "their AUROC needs both classes, so the run stops before it trains"
+    )
+    assert run.info["results"]["validation"]["positive"] == 0
+    assert "model" not in run.info  # set once the model is built
+    assert not (run.run / "metrics.jsonl").exists()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("arm", ["b0", "cpg"])
+def test_each_epochs_weights_are_saved_after_its_steps_and_score_that_epoch(
+    finished2: dict[str, Finished], arm: str
+) -> None:
+    run = finished2[arm]
+    per_epoch = run.info["results"]["steps"]["per_epoch"]
+    assert run.calls["saved_at"] == [(epoch, epoch * per_epoch) for epoch in range(1, EPOCHS + 1)]
+    assert run.calls["scored_with"] == [f"adapter-epoch{epoch}" for epoch in range(1, EPOCHS + 1)]
+    # The run trained between the saves, so each epoch's test scores are its own.
+    first, last = (pd.read_parquet(run.run / f"scores-epoch{e}.parquet") for e in (1, EPOCHS))
+    assert list(first["segment"]) == list(last["segment"])
+    assert not np.array_equal(first["z"].to_numpy(), last["z"].to_numpy())
+
+
+def later_epoch_scores_higher(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, calls: dict[str, list[Any]]
+) -> None:
+    """Held-out AUROCs that rise with the epoch, so that the stopping point is not epoch 1."""
+    real = module.fold_auroc
+
+    def auroc(scores: pd.Series, labels: pd.Series) -> Fraction:
+        real(scores, labels)  # the real one still checks its inputs
+        calls.setdefault("aurocs", []).append(1)
+        return Fraction(len(calls["aurocs"]), len(calls["aurocs"]) + 1)
+
+    monkeypatch.setattr(module, "fold_auroc", auroc)
+
+
+@pytest.mark.slow
+def test_a_later_epoch_with_a_higher_held_out_auroc_is_the_stopping_point(
+    built: WordcheckWorkspace, tmp_path: Path
+) -> None:
+    run = finish_pilot2(copy_workspace(built, tmp_path), "b0", prepare=later_epoch_scores_higher)
+    assert run.ended == "done", run.out
+    validation = run.info["results"]["validation"]
+    assert [validation["epochs"][str(e)]["auroc_exact"] for e in range(1, EPOCHS + 1)] == [
+        [e, e + 1] for e in range(1, EPOCHS + 1)
+    ]
+    assert validation["chosen_epoch"] == EPOCHS
+    chosen = (run.run / f"scores-epoch{EPOCHS}.parquet").read_bytes()
+    assert (run.run / "scores.parquet").read_bytes() == chosen
+    assert (run.run / "scores-epoch1.parquet").read_bytes() != chosen
+
+
+@pytest.mark.slow
+def test_the_held_out_draw_of_another_fold_comes_from_that_folds_stream(
+    built: WordcheckWorkspace, tmp_path: Path
+) -> None:
+    workspace = copy_workspace(built, tmp_path)
+
+    def stop_after_the_start(
+        module: ModuleType, monkeypatch: pytest.MonkeyPatch, calls: dict[str, list[Any]]
+    ) -> None:
+        def stop(*_args: Any) -> None:
+            raise module.StepError("stopped by the test once the statistics started")
+
+        monkeypatch.setattr(module, "make_optimiser", stop)
+
+    run = finish_pilot2(workspace, "cpg", 1, 2, prepare=stop_after_the_start)
+    assert run.info["error"]["message"] == "stopped by the test once the statistics started"
+    assert run.info["seeds"]["validation"] == {
+        "stream": 'runinfo.item_seed(101, "validation", 2)',
+        "seed": item_seed(101, "validation", 2),
+    }
+    held = expected_held_out(workspace, fold=2)
+    assert held != expected_held_out(workspace, fold=1)
+    assert run.info["results"]["validation"]["held_out"] == len(held)
+    assert not held & fold_sessions(workspace, 1, 2)

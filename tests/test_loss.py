@@ -156,6 +156,72 @@ def test_the_gain_refuses_inputs_that_do_not_fit(
         gain(z0_bar, z1_bar, y, stats, stats)
 
 
+# The gain without its reference: cpg_noref (pilot follow-up checks) ------------------------------
+
+
+LAMBDA_NOREF = 1.0  # cpg_noref's λG after the ramp (configs/pilot/cpg_noref.yaml)
+
+
+def noref_inputs() -> tuple[RunningStats, RunningStats, list[int], torch.Tensor]:
+    """Statistics and labels of four bags, and 2y − 1; only the first bag's words are right."""
+    stats0, stats1 = RunningStats.of(0.2, 1.5, SETTINGS), RunningStats.of(-0.1, 0.8, SETTINGS)
+    return stats0, stats1, [1, 0, 1, 0], floats(1.0, -1.0, 1.0, -1.0)
+
+
+def test_without_the_reference_the_gain_is_2y_minus_1_times_z0_hat_alone() -> None:
+    stats0, stats1, y, t = noref_inputs()
+    z0_bar, z1_bar = floats(0.5, -1.0, 2.0, 0.1), floats(1.0, 1.0, -0.5, 0.3)
+    noref = gain(z0_bar, z1_bar, y, stats0, stats1, reference=False)
+    assert torch.equal(noref, t * ((z0_bar - stats0.mu) / stats0.sigma))
+    z1_hat = (z1_bar - stats1.mu) / stats1.sigma
+    words_right = t * z1_hat > 0
+    assert words_right.tolist() == [True, False, False, False]
+    cpg = gain(z0_bar, z1_bar, y, stats0, stats1)
+    assert torch.equal(gain(z0_bar, z1_bar, y, stats0, stats1, reference=True), cpg)
+    assert torch.equal(cpg, noref - torch.clamp(t * z1_hat, min=0.0))
+    # The two gains part only where the words lean the right way, and there CPG's is lower.
+    assert torch.equal(cpg == noref, ~words_right)
+    assert bool((cpg[words_right] < noref[words_right]).all())
+    # x1's bag means enter nothing.
+    other = floats(-3.0, 4.0, 0.0, 9.0)
+    assert torch.equal(gain(z0_bar, other, y, stats0, stats1, reference=False), noref)
+
+
+def test_without_the_reference_z0_bar_gets_the_same_gradient_formula_and_z1_bar_none() -> None:
+    stats0, stats1, y, t = noref_inputs()
+    z0_bar = floats(0.5, -1.0, 2.0, 0.1, grad=True)
+    z1_bar = floats(1.0, 1.0, -0.5, 0.3, grad=True)
+    g = gain(z0_bar, z1_bar, y, stats0, stats1, reference=False)
+    g0, g1 = torch.autograd.grad(
+        LAMBDA_NOREF * soft_hinge(g, M, S).sum(),
+        (z0_bar, z1_bar),
+        allow_unused=True,
+        materialize_grads=True,
+    )
+    expected = -LAMBDA_NOREF * torch.sigmoid((M - g.detach()) / S) * t / stats0.sigma
+    torch.testing.assert_close(g0, expected, rtol=0.0, atol=1e-12)
+    assert torch.equal(g1, torch.zeros_like(g1))
+
+
+@pytest.mark.parametrize("value", [0, 1, None, "none"])
+def test_the_gain_refuses_a_reference_that_is_not_true_or_false(value: object) -> None:
+    stats = RunningStats.of(0.0, 1.0, SETTINGS)
+    with pytest.raises(ValueError, match=r"^reference must be True or False, not "):
+        gain(floats(0.1), floats(0.1), [1], stats, stats, reference=value)
+    with pytest.raises(ValueError, match=r"^reference must be True or False, not "):
+        step_measures(
+            [1],
+            floats(0.1),
+            floats(0.1),
+            floats(0.1).reshape(1, 1),
+            stats,
+            stats,
+            1.0,
+            SETTINGS,
+            reference=value,
+        )
+
+
 # Cross-entropy and the soft hinge --------------------------------------------------------------
 
 
@@ -408,11 +474,20 @@ def step(
     stats0: RunningStats,
     stats1: RunningStats,
     lambda_now: float = 1.0,
+    reference: bool = True,
 ) -> dict[str, int | float | None]:
     """The measures of a step whose x0 clips all score their bag's mean."""
     z0 = floats(*z0_bar)
     return step_measures(
-        y, z0, floats(*z1_bar), z0[:, None].expand(-1, 4), stats0, stats1, lambda_now, SETTINGS
+        y,
+        z0,
+        floats(*z1_bar),
+        z0[:, None].expand(-1, 4),
+        stats0,
+        stats1,
+        lambda_now,
+        SETTINGS,
+        reference=reference,
     )
 
 
@@ -445,6 +520,36 @@ def test_the_counts_split_the_bags_by_class_and_by_words() -> None:
         "active_negative_words_right": 1,
         "active_negative_words_wrong": 1,
     }
+
+
+def test_without_the_reference_a_bag_is_active_when_its_z0_hat_alone_is_below_the_margin() -> None:
+    unit = RunningStats.of(0.0, 1.0, SETTINGS)
+    # The bags of the test above. Without the reference the gains are 0.5, 2.0, −0.5 and
+    # 1.0, so only the third bag stays active; CPG's are −0.3, 1.2, −0.5 and 0.2.
+    z0, z1, y = [0.5, 2.0, 0.5, -1.0], [0.8, 0.8, 0.4, -0.8], [1, 1, 0, 0]
+    cpg = step(z0, z1, y, unit, unit)
+    noref = step(z0, z1, y, unit, unit, reference=False)
+    counts = {key: value for key, value in noref.items() if key.startswith(("bags", "active"))}
+    assert counts == {
+        "bags_positive_words_right": 2,
+        "bags_positive_words_wrong": 0,
+        "bags_negative_words_right": 1,
+        "bags_negative_words_wrong": 1,
+        "active_positive_words_right": 0,
+        "active_positive_words_wrong": 0,
+        "active_negative_words_right": 0,
+        "active_negative_words_wrong": 1,
+    }
+    assert (cpg["active_positive_words_right"], cpg["active_negative_words_right"]) == (1, 1)
+    # The words groups, the statistics and the CE push do not depend on the reference.
+    same = [key for key in STEP_MEASURES if not key.startswith(("active", "gain"))]
+    assert {key: noref[key] for key in same} == {key: cpg[key] for key in same}
+    # The gain's push follows the arm's own gain: sigmoid((m − G_b)/s)/σ0 per bag.
+    gains = floats(0.5, 2.0, -0.5, 1.0)
+    pushes = torch.sigmoid((M - gains) / S)
+    assert noref["gain_push"] == pytest.approx(float(pushes.mean()), abs=1e-12)
+    offset = -(pushes * floats(1.0, 1.0, -1.0, -1.0)).mean()
+    assert noref["gain_offset"] == pytest.approx(float(offset), abs=1e-12)
 
 
 def test_a_step_without_a_words_wrong_bag_logs_counts_of_0_and_no_nan() -> None:

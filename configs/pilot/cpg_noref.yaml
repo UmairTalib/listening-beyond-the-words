@@ -1,0 +1,10 @@
+# Arm cpg_noref of the pilot's follow-up checks: CPG without the reference in its gain; see
+# docs/pilot_followup.md, section "CPG without its reference". Fixed on 2026-12-04, after the
+# pilot's results and before any run of this arm. Every other setting comes from train.yaml,
+# which stays as the pilot froze it.
+
+extends: train.yaml # the shared settings (engineering conventions, section 5)
+arm: cpg_noref # pilot follow-up checks, section "CPG without its reference"
+views: [x1, x0, x2] # as CPG: x1 first, then x0, then x2; x1 still trains through its own cross-entropy term
+lambda_g: 1.0 # as CPG: λG = 1, ramped up over the first 20% of steps (train.yaml, gain.ramp_share)
+reference: none # the gain is G_b = (2y − 1)·ẑ0: CPG's reference, max(0, (2y − 1)·ẑ1), is left out

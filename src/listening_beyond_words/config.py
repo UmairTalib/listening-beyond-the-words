@@ -4,7 +4,10 @@
 sections "Fixed settings" and "Training"). An arm file, ``configs/pilot/b0.yaml``,
 ``b1.yaml`` or ``cpg.yaml``, extends it with ``extends: train.yaml`` and adds only its own
 keys: the arm, its views in the order in which a bag goes through the model, and λG, the
-weight of the gain term (``lambda_g``; B0 has none). One level only: the shared file
+weight of the gain term (``lambda_g``; B0 has none). The follow-up arm ``cpg_noref``
+(``configs/pilot/cpg_noref.yaml``; pilot follow-up checks, section "CPG without its
+reference") is CPG with one more key, ``reference: none``: its gain leaves out CPG's
+reference. One level only: the shared file
 extends nothing (engineering conventions, section 5). ``resolve_config`` reads a file
 with the file that it extends; ``load_arm`` checks every key and value of an arm and
 returns frozen dataclasses: ``ArmConfig``, with the shared settings in ``TrainSettings``.
@@ -41,13 +44,26 @@ from listening_beyond_words.voxtral import PROMPT
 
 SHARED_FILE: Final = "train.yaml"  # the one file that an arm file extends, in its folder
 EXTENDS: Final = "extends"
-ARMS: Final = ("b0", "b1", "cpg")
+CPG_NOREF: Final = "cpg_noref"  # pilot follow-up checks, section "CPG without its reference"
+ARMS: Final = ("b0", "b1", "cpg", CPG_NOREF)
 # The views of each arm, in the order in which a bag goes through the model: x1 first,
 # whose bag mean the gain reads, then x0 and x2 (pilot protocol, section "Training",
-# bullets "Arms and what trains" and "Calls").
+# bullets "Arms and what trains" and "Calls"); cpg_noref keeps CPG's views, and x1 still
+# trains through its own cross-entropy term.
 ARM_VIEWS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"b0": ("x0",), "b1": ("x1", "x0", "x2"), "cpg": ("x1", "x0", "x2")}
+    {
+        "b0": ("x0",),
+        "b1": ("x1", "x0", "x2"),
+        "cpg": ("x1", "x0", "x2"),
+        CPG_NOREF: ("x1", "x0", "x2"),
+    }
 )
+# The value of cpg_noref's own key, reference: its gain is G_b = (2y − 1)·ẑ0, without CPG's
+# reference max(0, (2y − 1)·ẑ1). No other arm has the key, so CPG's gain keeps it.
+NO_REFERENCE: Final = "none"
+# The second pilot's one new block of train.yaml, and the name of its draw's stream (pilot
+# follow-up checks, section "The second pilot", bullet "Who trains").
+VALIDATION: Final = "validation"
 CLIP_VERSIONS: Final = ("x0", "x1", "x2", "rev")
 MODEL: Final = "voxtral"  # the pin of configs/pilot/models.yaml that the code trains
 # precision.deterministic: pending until the commit that records the timing run sets
@@ -630,6 +646,43 @@ class TimingSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ValidationSettings:
+    """The second pilot's inner validation and stopping point (``validation``).
+
+    Only ``configs/pilot2/train.yaml`` holds the block (pilot follow-up checks, section "The
+    second pilot", bullets "Who trains" and "Stopping point"); the first pilot's has none.
+
+    Attributes:
+        share: The share of each group of label and gender among a fold-run's training
+            participants that is held out, rounded to the nearest whole number, halves up.
+        stream: The name of the draw's stream: ``item_seed(<round seed>, stream, <fold>)``.
+        checkpoints: When the trained weights are saved: at the end of every epoch.
+        view: The view on which each saved model scores the held-out participants.
+        measure: What picks the epoch: the AUROC of their participant scores.
+        tie: Which of the epochs with the same AUROC wins: the earliest.
+    """
+
+    share: float
+    stream: str
+    checkpoints: str
+    view: str
+    measure: str
+    tie: str
+
+    @classmethod
+    def _from_block(cls, block: _Block) -> "ValidationSettings":
+        """Read and check the block."""
+        return cls(
+            share=block.real("share", _FRACTION),
+            stream=block.choice("stream", (VALIDATION,)),
+            checkpoints=block.choice("checkpoints", ("epoch_end",)),
+            view=block.choice("view", ("x0",)),
+            measure=block.choice("measure", ("auroc",)),
+            tie=block.choice("tie", ("earlier_epoch",)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TrainSettings:
     """The shared training settings of ``train.yaml``, one dataclass per block.
 
@@ -647,6 +700,8 @@ class TrainSettings:
         rules: The checks and allowed changes read on the training logs.
         scoring: How a trained run scores its test fold.
         timing: The timing run of check F5.
+        validation: The second pilot's inner validation and stopping point; None for the
+            first pilot, whose ``train.yaml`` has no such block.
     """
 
     model: str
@@ -662,10 +717,14 @@ class TrainSettings:
     rules: RuleSettings
     scoring: ScoringSettings
     timing: TimingSettings
+    validation: ValidationSettings | None = None
 
     @classmethod
     def from_config(cls, config: Any) -> "TrainSettings":
         """Read the content of ``train.yaml`` and check every key and value.
+
+        The ``validation`` block is optional: the second pilot's ``train.yaml`` holds it,
+        the first pilot's does not, and either way every other key must be there.
 
         Args:
             config: The content of ``train.yaml``.
@@ -679,7 +738,15 @@ class TrainSettings:
                 implements, or the epochs of the gain-alive rule lie beyond ``epochs``.
                 The message names ``train.yaml``, the key and the rule.
         """
-        read = _Block(config, _keys(cls), SHARED_FILE)
+        keys = _keys(cls)
+        if not (isinstance(config, Mapping) and VALIDATION in config):
+            keys = tuple(key for key in keys if key != VALIDATION)
+        read = _Block(config, keys, SHARED_FILE)
+        validation = None
+        if VALIDATION in keys:
+            validation = ValidationSettings._from_block(
+                read.block(VALIDATION, _keys(ValidationSettings))
+            )
         epochs = read.whole("epochs", 1)
         rules = RuleSettings._from_block(read.block("rules", _keys(RuleSettings)))
         if rules.alive.epochs[-1] > epochs:
@@ -705,6 +772,7 @@ class TrainSettings:
             rules=rules,
             scoring=ScoringSettings._from_block(read.block("scoring", _keys(ScoringSettings))),
             timing=TimingSettings._from_block(read.block("timing", _keys(TimingSettings))),
+            validation=validation,
         )
 
 
@@ -895,16 +963,19 @@ class ArmConfig:
     """One arm of the pilot: its own keys, with the shared settings that it extends.
 
     Attributes:
-        arm: ``b0``, ``b1`` or ``cpg``.
+        arm: ``b0``, ``b1``, ``cpg`` or ``cpg_noref``.
         views: The trained views, in the order in which a bag goes through the model
             (``ARM_VIEWS``).
         lambda_g: λG, the weight of the gain term: 0.0 for B1, which computes and logs
-            the gain without training on it, above 0 for CPG; None for B0, which has no
-            gain term.
+            the gain without training on it, above 0 for CPG and ``cpg_noref``; None for
+            B0, which has no gain term.
         shared: The settings of ``train.yaml``.
         resolved: The arm file's keys without ``extends``, then those of ``train.yaml``,
             for ``run.json``.
         sha256: The SHA-256 of ``resolved`` as canonical JSON (``canonical_sha256``).
+        reference: Whether the gain subtracts CPG's reference, max(0, (2y − 1)·ẑ1): False
+            for ``cpg_noref`` only (``reference: none``), True for every other arm (B0 has
+            no gain to subtract it from).
     """
 
     arm: str
@@ -913,27 +984,31 @@ class ArmConfig:
     shared: TrainSettings
     resolved: dict[str, Any]
     sha256: str
+    reference: bool = True
 
 
 def load_arm(path: Path) -> ArmConfig:
     """Read an arm file with the shared settings that it extends, every key and value checked.
 
     The arm file holds ``extends: train.yaml``, its arm (and is named after it, such as
-    ``cpg.yaml``), its views, which must be its arm's (``ARM_VIEWS``), and, for B1 and
-    CPG, ``lambda_g``: 0.0 for B1, a float above 0 for CPG. B0 has no gain term and no
-    ``lambda_g``. ``train.yaml`` is read with ``TrainSettings.from_config``.
+    ``cpg.yaml``), its views, which must be its arm's (``ARM_VIEWS``), and, for B1, CPG
+    and ``cpg_noref``, ``lambda_g``: 0.0 for B1, a float above 0 for CPG and
+    ``cpg_noref``. B0 has no gain term and no ``lambda_g``. ``cpg_noref`` alone holds
+    ``reference: none``, which leaves CPG's reference out of its gain. ``train.yaml`` is
+    read with ``TrainSettings.from_config``.
 
     Args:
         path: The arm file, such as ``configs/pilot/cpg.yaml``.
 
     Returns:
-        The arm, its views and λG, the shared settings, the resolved config and its SHA-256.
+        The arm, its views, λG and whether its gain keeps the reference, the shared
+        settings, the resolved config and its SHA-256.
 
     Raises:
         StepError: If ``resolve_config`` or ``TrainSettings.from_config`` refuses the files,
             if the arm is not one of ``ARMS`` or not the file's name, or if a key of the arm
-            file is missing or unknown, its views are not its arm's, or ``lambda_g`` is not
-            a float of its arm's range.
+            file is missing or unknown, its views are not its arm's, ``lambda_g`` is not a
+            float of its arm's range, or ``reference`` is not ``none``.
     """
     config = resolve_config(path)
     own = config.own
@@ -942,7 +1017,11 @@ def load_arm(path: Path) -> ArmConfig:
         raise StepError(f"{path.name}: arm must be one of {list(ARMS)}, not {arm!r}")
     if path.stem != arm:
         raise StepError(f"{path.name} holds arm {arm!r}: an arm file is named after its arm")
-    keys = (EXTENDS, "arm", "views") if arm == "b0" else (EXTENDS, "arm", "views", "lambda_g")
+    keys: tuple[str, ...] = (EXTENDS, "arm", "views")
+    if arm != "b0":
+        keys += ("lambda_g",)
+    if arm == CPG_NOREF:
+        keys += ("reference",)
     read = _Block(own, keys, path.name)
     views = ARM_VIEWS[arm]
     if read.values["views"] != list(views):
@@ -950,8 +1029,12 @@ def load_arm(path: Path) -> ArmConfig:
     lambda_g = None
     if arm == "b1":
         lambda_g = read.real("lambda_g", _ZERO)
-    elif arm == "cpg":
+    elif arm in ("cpg", CPG_NOREF):
         lambda_g = read.real("lambda_g", _POSITIVE)
+    reference = True
+    if arm == CPG_NOREF:
+        read.choice("reference", (NO_REFERENCE,))
+        reference = False
     return ArmConfig(
         arm=arm,
         views=views,
@@ -959,4 +1042,5 @@ def load_arm(path: Path) -> ArmConfig:
         shared=TrainSettings.from_config(config.shared),
         resolved=config.resolved,
         sha256=config.sha256,
+        reference=reference,
     )

@@ -8,7 +8,7 @@ Author: Umair Talib · Supervisor: Ugonna Oleh
 
 [![CI](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml)
 
-> **Status (November 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The three diagnostics fixed in advance in [docs/pilot_diagnostics.md](docs/pilot_diagnostics.md) have run: a summary of the gain term, a probe of the frozen audio encoder, and the main study's power simulated with the pilot's numbers. Their results are on that page and in [`reports/pilot/`](reports/pilot/). The pilot report comes next, then the main study.
+> **Status (December 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The three diagnostics fixed in advance in [docs/pilot_diagnostics.md](docs/pilot_diagnostics.md) have run: a summary of the gain term, a probe of the frozen audio encoder, and the main study's power simulated with the pilot's numbers. Their results are on that page and in [`reports/pilot/`](reports/pilot/). Three follow-up checks come next, with their rules fixed in advance in [docs/pilot_followup.md](docs/pilot_followup.md) on 2026-12-04: a model on 119 voice measures, CPG without the re-voiced clip in its gain, and a second pilot in which every arm stops training where held-out participants say so. They were chosen after the pilot's results and change neither its outcome nor its decision. The pilot report and the main study follow.
 
 ---
 
@@ -67,11 +67,11 @@ Each value is the mean of 10 per-fold AUROCs. CPG − B0 is +0.047 on the origin
 ## Repository layout
 
 ```text
-src/listening_beyond_words/   library code: data pipeline, clip versions, encoder caches, the CPG loss, training, the analysis of the test scores and the pilot's diagnostics
+src/listening_beyond_words/   library code: data pipeline, clip versions, encoder caches, the CPG loss, training, the analysis of the test scores, the pilot's diagnostics and its follow-up checks
 tests/                        unit tests on synthetic data
-configs/                      settings and pins: data.yaml, models.yaml, the shared training settings, one config per arm, the analysis settings (evaluate.yaml) and those of the diagnostics (probe.yaml, power.yaml)
+configs/                      settings and pins: data.yaml, models.yaml, the shared training settings, one config per arm, the analysis settings (evaluate.yaml), those of the diagnostics (probe.yaml, power.yaml) and those of the follow-up checks (voice_model.yaml, cpg_noref.yaml, noref.yaml and configs/pilot2/)
 scripts/                      one Python script per pipeline step and shell scripts for OMNI; scripts/slurm/ holds the Slurm job files
-docs/                         pilot protocol, pilot analysis, pilot diagnostics, engineering conventions and glossary
+docs/                         pilot protocol, pilot analysis, pilot diagnostics, pilot follow-up checks, engineering conventions and glossary
 ```
 
 ## Development
@@ -98,7 +98,7 @@ U. Oleh, U. Talib, M. A. Alam, and R. Obermaisser, "Leakage-Resilient Diarizatio
 
 ## Documentation
 
-See [`docs/README.md`](docs/README.md) for the pilot protocol, the pilot analysis, the pilot diagnostics, the engineering conventions and a glossary.
+See [`docs/README.md`](docs/README.md) for the pilot protocol, the pilot analysis, the pilot diagnostics, the pilot follow-up checks, the engineering conventions and a glossary.
 
 ## Licence
 

@@ -56,7 +56,7 @@ BAGS = tuple(
 )
 PAIR = BAGS[:2]  # one positive and one negative bag, the long clip among them: quicker steps
 TOTAL = 20  # T of most tests: 1 warm-up step, a λG ramp of 4
-CALLS = {"b0": 5, "b1": 14, "cpg": 14}  # one call per bag and view, the long clip's own one more
+CALLS = {"b0": 5, "b1": 14, "cpg": 14, "cpg_noref": 14}  # one per bag and view, +1 long clip
 # A share of steps after which λG is 1 for T = 20.
 RAMPED = 10
 # The keys of a step's line of metrics.jsonl: every arm's, B0's, and those of B1 and CPG.
@@ -113,7 +113,8 @@ class Reader:
 
 @pytest.fixture(scope="module")
 def arms() -> dict[str, ArmConfig]:
-    return {name: load_arm(CONFIGS / f"{name}.yaml") for name in ("b0", "b1", "cpg")}
+    names = ("b0", "b1", "cpg", "cpg_noref")
+    return {name: load_arm(CONFIGS / f"{name}.yaml") for name in names}
 
 
 @pytest.fixture(scope="module")
@@ -487,7 +488,7 @@ def test_zero_gradients_at_a_rate_above_0_shrink_every_trained_tensor_by_the_wei
 # One step --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["b0", "b1", "cpg"])
+@pytest.mark.parametrize("name", ["b0", "b1", "cpg", "cpg_noref"])
 def test_a_step_of_each_arm_runs_and_gives_every_lora_b_and_the_adapter_a_gradient(
     snapshot: Path, arms: dict[str, ArmConfig], prompts: dict, name: str
 ) -> None:
@@ -517,6 +518,31 @@ def test_a_step_of_each_arm_runs_and_gives_every_lora_b_and_the_adapter_a_gradie
         assert line["z0_over_z1"] == line["z0_bar_abs_mean"] / line["z1_bar_abs_mean"]
 
 
+@pytest.mark.parametrize("name", ["b1", "cpg", "cpg_noref"])
+def test_each_step_logs_its_measures_with_its_arms_own_gain(
+    snapshot: Path,
+    arms: dict[str, ArmConfig],
+    prompts: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    # The logged active counts, pushes and offset come from the gain that the arm trains on:
+    # cpg_noref's without the reference, the others' with it.
+    references: list[bool] = []
+    real = training.step_measures
+
+    def measured(*args: Any, **kwargs: Any) -> Any:
+        references.append(kwargs.get("reference", True))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(training, "step_measures", measured)
+    run = start(snapshot, arms[name], prompts)
+    run.step(0)
+    assert references == [arms[name].reference]
+    assert arms[name].reference is (name != "cpg_noref")
+
+
+@pytest.mark.parametrize("name", ["cpg", "cpg_noref"])
 @pytest.mark.parametrize(("step", "weight"), [(RAMPED, 1.0), (2, 0.5)])  # ramped, half-way
 def test_x1_gets_its_ce_gradient_alone_and_none_through_the_gain(
     snapshot: Path,
@@ -525,8 +551,9 @@ def test_x1_gets_its_ce_gradient_alone_and_none_through_the_gain(
     monkeypatch: pytest.MonkeyPatch,
     step: int,
     weight: float,
+    name: str,
 ) -> None:
-    arm = tuned(arms["cpg"], init_scale=256.0)  # no overflow in the backward pass (see below)
+    arm = tuned(arms[name], init_scale=256.0)  # no overflow in the backward pass (see below)
     run = start(snapshot, arm, prompts, nudged=True)
     stats, settings = run.stats, arm.shared.gain
     assert stats is not None
@@ -538,16 +565,19 @@ def test_x1_gets_its_ce_gradient_alone_and_none_through_the_gain(
     labels = {bag.session: bag.label for bag in BAGS}
     per_bag = record.scale / len(BAGS)
     scores = {(view, session): z for view, session, z in seen}
+    parted = 0  # bags on which the gains with and without the reference differ
     for bag in BAGS:
         y = bag.label
         z1, z0 = scores[("x1", bag.session)], scores[("x0", bag.session)]
         # x1: its own CE's gradient and nothing else, though the gain read its bag mean.
         ce1 = (torch.sigmoid(z1.detach()) - y) / 4  # dCE/dz of the bag's mean CE
         torch.testing.assert_close(z1.grad, per_bag * 0.25 * ce1, rtol=1e-5, atol=1e-6)
-        # x0: its CE's gradient plus a quarter of λG times the gain's push on the bag mean.
-        g = gain(
-            z0.detach().mean().reshape(1), z1.detach().mean().reshape(1), [y], stats.x0, stats.x1
-        )
+        # x0: its CE's gradient plus a quarter of λG times the gain's push on the bag mean,
+        # with the arm's own gain: CPG's, or cpg_noref's without the reference.
+        means = (z0.detach().mean().reshape(1), z1.detach().mean().reshape(1), [y])
+        g = gain(*means, stats.x0, stats.x1, reference=arm.reference)
+        other = gain(*means, stats.x0, stats.x1, reference=not arm.reference)
+        parted += int(not torch.equal(g, other))
         push = (
             -torch.sigmoid((settings.margin - g) / settings.softness) * (2 * y - 1) / stats.x0.sigma
         )
@@ -556,6 +586,7 @@ def test_x1_gets_its_ce_gradient_alone_and_none_through_the_gain(
         torch.testing.assert_close(z0.grad, expected, rtol=1e-5, atol=1e-6)
         assert float(push.abs()) > 0
     assert set(labels.values()) == {0, 1}
+    assert parted > 0  # some bag's words lean the right way, so the two arms' gains differ there
     # The logged loss holds the gain at the same weight: CE part plus λG times the hinge.
     assert record.hinge is not None
     assert record.loss == pytest.approx(record.ce_part + weight * record.hinge, rel=1e-6)

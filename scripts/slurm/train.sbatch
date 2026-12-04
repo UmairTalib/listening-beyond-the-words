@@ -3,7 +3,9 @@
 # Each task trains from the pinned encoder caches, saves LoRA and the adapter copy, and then
 # scores its own test fold on x0 and rev; it writes
 # $LBW_WORKSPACE/runs/pilot/pilot-<arm>-r<round>-f<fold>-<YYYYmmdd-HHMMSS>/ and logs
-# aggregate numbers only. With --timing it is the timing run of check F5 (CPG, round 1,
+# aggregate numbers only (a run of configs/pilot2/ writes $LBW_WORKSPACE/runs/pilot2/
+# pilot2-<arm>-r<round>-f<fold>-<time>/ with the weights and scores of each epoch). With
+# --timing it is the timing run of check F5 (CPG, round 1,
 # fold 1, one task), which writes $LBW_WORKSPACE/derived/train_timing/run-<job id>/run.json
 # only. The timing run (job 12618228, 2026-11-25) measured a three-view step at 13.8 s in
 # strict mode: about 1.04 h of training for 3 epochs and 1.4 h for 4, about 1.5 h with the
@@ -16,6 +18,12 @@
 #
 # Submit from an OMNI login node, at most two arrays at a time (10 GPU tasks):
 #   scripts/slurm/submit.sh --job-name=lbw-train-<arm> train configs/pilot/<arm>.yaml <round>
+# The follow-up arm cpg_noref (docs/pilot_followup.md) is submitted the same way, with
+# configs/pilot/cpg_noref.yaml. The second pilot's runs (configs/pilot2/<arm>.yaml) score
+# each of their 3 saved epochs on the test fold and the held-out participants, about four
+# times the clips that a pilot run scores, so they take a longer limit:
+#   scripts/slurm/submit.sh --job-name=lbw-train-<arm> --time=03:30:00 train \
+#     configs/pilot2/<arm>.yaml <round>
 # and the timing run, held until the CPU and GPU tests pass:
 #   scripts/slurm/submit.sh --job-name=lbw-train-cpg --array=0 --time=01:00:00 \
 #     --dependency=afterok:<CPU-test job>:<GPU-test job> train configs/pilot/cpg.yaml 1 --timing

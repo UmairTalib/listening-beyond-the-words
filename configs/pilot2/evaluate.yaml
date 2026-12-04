@@ -1,0 +1,22 @@
+# Settings of the second pilot's analysis; see docs/pilot_followup.md, section "The second
+# pilot", bullets "Checks first", "Rule", "Reading" and "Also reported". Fixed on 2026-12-04,
+# before any run of the second pilot exists. The job also reads the pinned labels,
+# partitions and zero-shot scores of the first pilot (configs/pilot/data.yaml) and the kept
+# runs pinned below (runs).
+
+arms: [zeroshot, b0, cpg] # the zero-shot arm, read from its pinned scores, and the second pilot's two trained arms
+views: [x0, rev] # the two test views (train.yaml, scoring.views)
+differences: [[cpg, b0], [b0, zeroshot], [cpg, zeroshot]] # first minus second, fold by fold on the same participants, averaged over the 10 fold-runs: Δ = CPG − B0 first, then each trained arm minus the zero-shot arm
+bootstrap: # bullet "Rule": the pilot analysis's rule (section "Intervals"); one draw serves both rounds, every arm, both views and every epoch
+  resamples: 10000 # as the pilot analysis's draws (pilot protocol, fixed settings "Intervals")
+  seed: 114 # the draws' own stream: runinfo.item_seed(114, "pilot2", "bootstrap"); a seed no other step uses
+  levels: [0.8, 0.95] # NumPy's linear percentiles, as in the pilot analysis
+checks: # bullet "Checks first"; F2's bounds stay in train.yaml (rules.alive), where each CPG run reads them
+  f3_min_auroc: 0.6 # F3: B0's mean AUROC on x0 is at least 0.60, compared exactly, as in the pilot
+rule: # bullet "Rule": the pilot's rule, unchanged (pilot protocol, section "Decision rule"), read on the point estimates of Δ on x0 and rev
+  green_at_least: 0.03 # as configs/pilot/evaluate.yaml
+  red_at_most: -0.04 # as configs/pilot/evaluate.yaml
+epochs: # bullets "Stopping point" and "Also reported"
+  saved: [1, 2, 3] # the epochs whose weights every run saves and scores; each arm's test AUROC is reported at each, with no selection
+  untrained: 0 # the untrained model as a fourth candidate, in the also-reported reading only: its scores are the pinned zero-shot scores, and it wins a tie
+runs: {} # the 20 runs of B0 and CPG, pinned once they have ended, each by its folder and the SHA-256 of its scores.parquet and of its run.json (pilot analysis, section "Runs and pins")

@@ -23,6 +23,11 @@ never falls below a quarter of the start spread nor below 0.1.
 
 ``step_measures`` gives one step's logged counts and measures (bullet "Logged measures"):
 aggregates over the step's bags only, never an ID.
+
+The follow-up arm ``cpg_noref`` (pilot follow-up checks, section "CPG without its
+reference") leaves the reference out: its gain is G_b = (2y − 1)·ẑ0 (``reference=False``).
+Everything else stays as above: ẑ1 is still formed, for the logged words groups, and the
+running statistics of both views still update.
 """
 
 import dataclasses
@@ -318,8 +323,11 @@ def _gain_parts(
     y: torch.Tensor | Sequence[int],
     stats0: RunningStats,
     stats1: RunningStats,
+    reference: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """2y − 1, ẑ1 and G_b of each bag, in the gain's dtype; only G_b has z̄0's graph."""
+    if not isinstance(reference, bool):
+        raise ValueError(f"reference must be True or False, not {reference!r}")
     if z0_bar.ndim != 1 or z0_bar.numel() == 0 or z1_bar.shape != z0_bar.shape:
         raise ValueError(
             "z0_bar and z1_bar must both have shape (B,) with B of at least 1, not"
@@ -332,6 +340,8 @@ def _gain_parts(
     t = 2.0 * _labels(y, z0) - 1.0
     z0_hat = (z0 - stats0.mu) / stats0.sigma
     z1_hat = (z1 - stats1.mu) / stats1.sigma
+    if not reference:  # cpg_noref: G_b = (2y − 1)·ẑ0
+        return t, z1_hat, t * z0_hat
     return t, z1_hat, t * z0_hat - torch.clamp(t * z1_hat, min=0.0)
 
 
@@ -341,6 +351,8 @@ def gain(
     y: torch.Tensor | Sequence[int],
     stats0: RunningStats,
     stats1: RunningStats,
+    *,
+    reference: bool = True,
 ) -> torch.Tensor:
     """Return the gain G_b of each bag.
 
@@ -350,7 +362,9 @@ def gain(
     leans the wrong way. ẑ1, μ and σ pass no gradient, so the gradient of
     λG · ``soft_hinge``(G_b) on z̄0 is −λG·sigmoid((m − G_b)/s)·(2y − 1)/σ0, and z̄1 gets
     none. Computed in at least fp32: fp16 inputs are cast to fp32 first, and float64
-    inputs stay float64.
+    inputs stay float64. With ``reference=False`` (``cpg_noref``; pilot follow-up checks,
+    section "CPG without its reference") the reference is left out: G_b = (2y − 1)·ẑ0,
+    with the same gradient formula on z̄0, and z̄1 enters nothing.
 
     Args:
         z0_bar: Each bag's mean z on ``x0``, shape (B,).
@@ -358,15 +372,16 @@ def gain(
         y: Each bag's label, 1 if PHQ-8-positive and 0 if not, shape (B,).
         stats0: The running statistics of ``x0``, from before the step.
         stats1: The running statistics of ``x1``, from before the step.
+        reference: Whether G_b subtracts the reference (the arm's ``reference``).
 
     Returns:
         G_b, shape (B,), in at least fp32, with the graph of ``z0_bar`` only.
 
     Raises:
         ValueError: If the bag means are not floating point or not both of shape (B,)
-            with B of at least 1, or a label is not 0 or 1.
+            with B of at least 1, a label is not 0 or 1, or ``reference`` is not a bool.
     """
-    return _gain_parts(z0_bar, z1_bar, y, stats0, stats1)[2]
+    return _gain_parts(z0_bar, z1_bar, y, stats0, stats1, reference)[2]
 
 
 def share_steps(share: float, total_steps: int) -> int:
@@ -435,12 +450,16 @@ def step_measures(
     stats1: RunningStats,
     lambda_now: float,
     settings: GainSettings,
+    *,
+    reference: bool = True,
 ) -> dict[str, int | float | None]:
     """Return the logged counts and measures of one step of B1 or CPG (``STEP_MEASURES``).
 
     They follow the pilot protocol, section "Training", bullet "Logged measures", and hold
     no participant ID. G_b and ẑ1 are computed as in the loss (``gain``), from the same bag
-    means and the statistics from before the step's update.
+    means and the statistics from before the step's update, and with the same
+    ``reference``: for ``cpg_noref`` a bag is active when (2y − 1)·ẑ0 < m, while its words
+    group still comes from ẑ1.
 
     - Counts, from which the shares are formed per epoch: the bags and the active bags
       (G_b < m) of each class and words group. The words are right when (2y − 1)·ẑ1 > 0,
@@ -467,6 +486,7 @@ def step_measures(
         stats1: The running statistics of ``x1`` that the step's gains used.
         lambda_now: λG at the step (``lambda_g``).
         settings: The gain's settings (``gain`` in ``train.yaml``).
+        reference: Whether G_b subtracts the reference, as in the loss.
 
     Returns:
         The values of ``STEP_MEASURES``: counts as whole numbers, the rest as finite floats,
@@ -479,7 +499,7 @@ def step_measures(
     if not (math.isfinite(lambda_now) and lambda_now >= 0.0):
         raise ValueError(f"λG must be a finite number of at least 0, not {lambda_now!r}")
     with torch.no_grad():
-        t, z1_hat, g = _gain_parts(z0_bar.detach(), z1_bar.detach(), y, stats0, stats1)
+        t, z1_hat, g = _gain_parts(z0_bar.detach(), z1_bar.detach(), y, stats0, stats1, reference)
         if z0.ndim != 2 or z0.shape[0] != g.shape[0] or z0.shape[1] == 0:
             raise ValueError(
                 f"z0 must hold one row of clips per bag, shape ({g.shape[0]}, S), not"

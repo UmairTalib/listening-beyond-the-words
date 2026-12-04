@@ -30,18 +30,22 @@ in ``configs/pilot/train.yaml`` (``config.SamplerSettings``). The sampler is bui
 training participants of a fold-run only (``training_people``).
 """
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Final
 
 import numpy as np
 import pandas as pd
 
-from listening_beyond_words.config import SamplerSettings
+from listening_beyond_words.config import VALIDATION, SamplerSettings
 from listening_beyond_words.runinfo import StepError, item_seed
 
 STREAM: Final = "bags"  # the sampler's stream: item_seed(<round seed>, STREAM, <fold>)
+# The second pilot's held-out draw: item_seed(<round seed>, VALIDATION_STREAM, <fold>).
+VALIDATION_STREAM: Final = VALIDATION
 POSITIVE: Final = 1  # the label of a PHQ-8-positive participant (total of 10 or more)
 NEGATIVE: Final = 0
 # The options of train.yaml's sampler that this code implements (read-only).
@@ -181,8 +185,9 @@ def stream_seed(round_seed: int, fold: int) -> int:
 def training_people(partitions: pd.DataFrame, round_number: int, fold: int) -> tuple[int, ...]:
     """Return the training participants of a fold-run: those of the round's other folds.
 
-    No part of a training fold is held out (pilot protocol, section "Training", bullet "Who
-    trains, and seeds").
+    No part of a training fold is held out in the pilot (pilot protocol, section "Training",
+    bullet "Who trains, and seeds"); the second pilot holds out a share of them
+    (``held_out_people``).
 
     Args:
         partitions: The pinned partitions (``clips.load_pinned_partitions``): columns
@@ -206,6 +211,115 @@ def training_people(partitions: pd.DataFrame, round_number: int, fold: int) -> t
     return tuple(
         sorted(int(session) for session in in_round.loc[in_round["fold"] != fold, "session"])
     )
+
+
+def held_out_count(size: int, share: float) -> int:
+    """Return share·size rounded to the nearest whole number, halves up.
+
+    The share is taken as the decimal that the config writes, so that 0.15 of 10 is exactly
+    1.5 and rounds to 2, never to 1 from the rounding of 0.15 in binary.
+
+    Args:
+        size: The size of a group, at least 0.
+        share: The share, above 0 and below 1.
+
+    Returns:
+        The number of the group's participants to hold out.
+
+    Raises:
+        ValueError: If the size or the share is outside its range.
+    """
+    if isinstance(size, bool) or size < 0:
+        raise ValueError(f"a group's size must be a whole number of at least 0, not {size!r}")
+    if not (math.isfinite(share) and 0.0 < share < 1.0):
+        raise ValueError(f"the held-out share must lie above 0 and below 1, not {share!r}")
+    return math.floor(Fraction(repr(float(share))) * size + Fraction(1, 2))
+
+
+@dataclass(frozen=True, slots=True)
+class HeldOut:
+    """The second pilot's inner validation of one fold-run (``held_out_people``).
+
+    Attributes:
+        sessions: The held-out participants' session IDs, in ascending order.
+        groups: Per group of label and gender, ``"<label>_<gender>"``, its size among the
+            fold-run's training participants and how many of it are held out: counts only.
+    """
+
+    sessions: tuple[int, ...]
+    groups: dict[str, dict[str, int]]
+
+
+def held_out_people(
+    people: Sequence[int], labels: pd.DataFrame, share: float, seed: int
+) -> HeldOut:
+    """Hold out a share of a fold-run's training participants, within label and gender.
+
+    Pilot follow-up checks, section "The second pilot", bullet "Who trains": within each
+    group of label and gender, ``held_out_count`` of its size, drawn without replacement.
+    The draw takes one ``numpy.random.default_rng(seed)``; the groups come in ascending
+    order of label, then gender (``0_female``, ``0_male``, ``1_female``, ``1_male``), and in
+    each group ``Generator.choice(n, k, replace=False)`` picks k of its n participants,
+    taken in ascending session ID. The seed is ``validation_seed`` of the round's seed and
+    the fold, so the draw follows from the round, the fold and the participants alone: B0
+    and CPG of a fold-run hold out the same participants.
+
+    Args:
+        people: The fold-run's training participants (``training_people``).
+        labels: The pinned labels (``clips.load_pinned_labels``), indexed by session ID,
+            with the columns ``label`` and ``gender``; other rows are ignored.
+        share: The share to hold out (``validation.share``: 0.15).
+        seed: The draw's seed (``validation_seed``).
+
+    Returns:
+        The held-out participants and the counts of each group.
+
+    Raises:
+        StepError: If a participant has no label or gender, a label is not 0 or 1, a
+            gender is not a word, or a participant is listed twice.
+        ValueError: If the share or the seed is outside its range.
+    """
+    if isinstance(seed, bool) or seed < 0:
+        raise ValueError(f"the seed must be a whole number of at least 0, not {seed!r}")
+    sessions = [int(session) for session in people]
+    if len(set(sessions)) != len(sessions):
+        raise StepError("a training participant is listed twice")
+    missing = sorted(set(sessions) - {int(session) for session in labels.index})
+    if missing:
+        raise StepError(f"{len(missing)} training participants have no label")
+    members: dict[tuple[int, str], list[int]] = {}
+    for session in sorted(sessions):
+        label, gender = labels.loc[session, "label"], labels.loc[session, "gender"]
+        if isinstance(label, bool | np.bool_) or label not in (POSITIVE, NEGATIVE):
+            raise StepError(f"a training participant's label must be 1 or 0, not {label!r}")
+        if not isinstance(gender, str) or not gender:
+            raise StepError(f"a training participant's gender must be a word, not {gender!r}")
+        members.setdefault((POSITIVE if label == POSITIVE else NEGATIVE, gender), []).append(
+            session
+        )
+    rng = np.random.default_rng(int(seed))
+    chosen: list[int] = []
+    groups: dict[str, dict[str, int]] = {}
+    for key in sorted(members):
+        group = members[key]
+        count = held_out_count(len(group), share)
+        picked = rng.choice(len(group), size=count, replace=False)
+        chosen.extend(group[int(index)] for index in picked)
+        groups[f"{key[0]}_{key[1]}"] = {"size": len(group), "held_out": count}
+    return HeldOut(sessions=tuple(sorted(chosen)), groups=groups)
+
+
+def validation_seed(round_seed: int, fold: int) -> int:
+    """Return the seed of a fold-run's held-out draw: ``item_seed(round_seed, "validation", fold)``.
+
+    Args:
+        round_seed: The round's seed (``seeds`` in ``train.yaml``: 101 or 102).
+        fold: The fold-run's test fold, from 1.
+
+    Returns:
+        The seed of ``numpy.random.default_rng``.
+    """
+    return item_seed(round_seed, VALIDATION_STREAM, fold)
 
 
 @dataclass(slots=True)
