@@ -20,7 +20,11 @@ b1.yaml or cpg.yaml) with configs/pilot/train.yaml, which it extends (config.loa
 configs/pilot/data.yaml (bags, encoder_cache and the pins) and the pinned model in
 configs/pilot/models.yaml. A run is defined by its arm file, its round and its fold: no
 option changes a setting, and the arm file must be one of configs/pilot/ in the checkout,
-so that the clean-checkout and release-tag guards cover the settings it runs with.
+so that the clean-checkout and release-tag guards cover the settings it runs with. The
+follow-up arm configs/pilot/cpg_noref.yaml (docs/pilot_followup.md, section "CPG without
+its reference") trains as CPG with the gain G_b = (2y − 1)·ẑ0; it gets the verdict of check
+F1 alone (no F2, no rule), comes from the newest v0.1.x tag like every run after the
+freeze, and writes runs/pilot/pilot-cpg_noref-r<round>-f<fold>-<time>/.
 
 Stages, in one process:
   1. Guards: a Slurm job, offline, a clean checkout, a GPU; the arm file in
@@ -102,7 +106,13 @@ Writes $LBW_WORKSPACE/runs/pilot/pilot-<arm>-r<round>-f<fold>-<YYYYmmdd-HHMMSS>/
                   which verdicts the run reads and where they were read
                   (results.rule_readings), the hours and peak GPU memory of training and of
                   scoring, the watches and the label-free numbers of the scores
-and, with --timing, only $LBW_WORKSPACE/derived/train_timing/run-<job id>/run.json. A job
+and, with --timing, only $LBW_WORKSPACE/derived/train_timing/run-<job id>/run.json. A run
+of the second pilot (configs/pilot2/<arm>.yaml) writes $LBW_WORKSPACE/runs/pilot2/
+pilot2-<arm>-r<round>-f<fold>-<YYYYmmdd-HHMMSS>/ with adapter-epoch<e>/ in place of adapter/
+(the weights at the end of each epoch), scores-epoch<e>.parquet (the test fold's scores of
+each saved epoch), validation-epoch<e>.parquet (the held-out participants' x0 scores of each
+saved epoch) and scores.parquet, byte for byte the chosen epoch's scores-epoch<e>.parquet;
+it keeps only the training participants' labels, so it holds no test label. A job
 that fails also leaves errors.log there: traceback frames and error types, never a message.
 The job logs aggregate numbers only; a failure may name its segment on its one FAILED line
 and in run.json's error. metrics.jsonl and scores.parquet stay in the workspace on OMNI.
@@ -110,6 +120,7 @@ and in run.json's error. metrics.jsonl and scores.parquet stay in the workspace 
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import json
 import logging
@@ -133,22 +144,27 @@ import yaml
 
 from listening_beyond_words.bags import STREAM as BAG_STREAM
 from listening_beyond_words.bags import (
+    VALIDATION_STREAM,
     Bag,
     BagSampler,
     BagSettings,
+    held_out_people,
     stream_seed,
     training_people,
+    validation_seed,
 )
 from listening_beyond_words.cache import CacheSettings, PinnedCache, pinned_cache, read_file
 from listening_beyond_words.clips import load_pinned_labels, load_pinned_partitions
 from listening_beyond_words.config import (
     CLIP_VERSIONS,
+    CPG_NOREF,
     STRICT,
     WARN_ONLY,
     ArmConfig,
     load_arm,
     resolve_config,
 )
+from listening_beyond_words.evaluation import fold_auroc, person_scores
 from listening_beyond_words.loss import ce_on_z, gain, share_steps, soft_hinge
 from listening_beyond_words.models import ModelPin, load_pins, local_snapshot, snapshot_record
 from listening_beyond_words.partitions import N_FOLDS
@@ -175,6 +191,7 @@ from listening_beyond_words.scoring import embargo, label_free, score_views, wat
 from listening_beyond_words.settings import Workspace, get_workspace
 from listening_beyond_words.training import (
     ADAPTER_FILE,
+    MAX_LEFT_BYTES,
     PACKAGES,
     TORCH_STREAM,
     Optimiser,
@@ -214,9 +231,15 @@ MODELS = Path("configs/pilot/models.yaml")
 CONFIGS = Path("configs/pilot")
 STEP = "train"
 STUDY = "pilot"
+# The second pilot (docs/pilot_followup.md, section "The second pilot"): its arm files and
+# its train.yaml, the only one with the validation block, are in their own folder, and its
+# runs go to runs/pilot2/. It reads the first pilot's data.yaml and models.yaml.
+PILOT2_CONFIGS = Path("configs/pilot2")
+PILOT2 = "pilot2"
+PILOT2_ARMS = ("b0", "cpg")  # the second pilot's arms; B1 and cpg_noref are not part of it
 USAGE = (
     "usage: train.py --config configs/pilot/<arm>.yaml --round <round> --fold <fold>"
-    " [--timing] [--allow-dirty] [--verbose]"
+    " [--timing] [--allow-dirty] [--verbose] (or configs/pilot2/<arm>.yaml)"
 )
 # The first runs, which may run before the settings freeze, are runinfo.FIRST_RUNS: B0's
 # round 1, and CPG's round 1, fold 1, whose training logs decide the two allowed rules.
@@ -236,6 +259,13 @@ TIMING = "train_timing"  # the timing run writes derived/train_timing/run-<job i
 METRICS = "metrics.jsonl"
 RUN_LOG = "run.log"
 ADAPTER = "adapter"
+# The second pilot's files per saved epoch e: the weights saved at its end, the test fold's
+# scores (as scores.parquet) and the held-out participants' scores on x0 (pilot follow-up
+# checks, section "The second pilot", bullet "Stopping point"). scores.parquet holds the
+# chosen epoch's test scores, byte for byte those of its scores-epoch<e>.parquet.
+SAVED = "adapter-epoch{}"
+EPOCH_SCORES = "scores-epoch{}.parquet"
+HELD_OUT_SCORES = "validation-epoch{}.parquet"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 logger = logging.getLogger(__name__)
@@ -244,9 +274,9 @@ logger = logging.getLogger(__name__)
 # The machine and the record ------------------------------------------------------------------
 
 
-def run_name(arm: str, round_number: int, fold: int) -> str:
+def run_name(arm: str, round_number: int, fold: int, study: str = STUDY) -> str:
     """The run's name: study, arm, round, fold and the UTC time (conventions, section 4)."""
-    return f"{STUDY}-{arm}-r{round_number}-f{fold}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    return f"{study}-{arm}-r{round_number}-f{fold}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
 
 
 def ids_sha256(ids: Any) -> str:
@@ -304,8 +334,14 @@ def parse_arguments(argv: Sequence[str]) -> Arguments:
     )
 
 
-def release_guard(git: Mapping[str, Any], arm: str, round_number: int, fold: int) -> str:
+def release_guard(
+    git: Mapping[str, Any], arm: str, round_number: int, fold: int, study: str = STUDY
+) -> str:
     """Refuse a run that the release tags do not allow; return what allowed it.
+
+    The exemption of the first runs belongs to the first pilot: a run of the second pilot,
+    like one of ``cpg_noref``, needs a release tag whatever its arm, round and fold (pilot
+    follow-up checks, section "Order", point 3).
 
     Pilot protocol, section "Training", bullet "Order, release tag and fallbacks": until a
     v0.1.x tag exists in the clone, only B0's round 1 and CPG's round 1, fold 1 run (the
@@ -318,7 +354,7 @@ def release_guard(git: Mapping[str, Any], arm: str, round_number: int, fold: int
     """
     released = [str(tag) for tag in git.get("release_tags") or []]
     if not released:
-        if is_first_run(arm, round_number, fold):
+        if study == STUDY and is_first_run(arm, round_number, fold):
             return "no v0.1.x tag yet: one of the first runs (B0's round 1, CPG's round 1, fold 1)"
         raise StepError(
             f"no {RELEASE_TAGS} tag exists yet: before the settings freeze only B0's round 1"
@@ -343,18 +379,23 @@ def release_guard(git: Mapping[str, Any], arm: str, round_number: int, fold: int
     return f"at the release tag {newest}"
 
 
-def check_config_folder(config: Path) -> None:
-    """Refuse an arm file outside the checkout's ``CONFIGS`` folder.
+def check_config_folder(config: Path) -> str:
+    """Refuse an arm file outside the checkout's two folders of arm files; return its study.
 
     A run is defined by its committed arm file, its round and its fold (engineering
     conventions, section 5): an arm file elsewhere, with a train.yaml beside it, would
-    escape the clean-checkout and release-tag guards, which see the checkout only.
+    escape the clean-checkout and release-tag guards, which see the checkout only. The
+    pilot's arm files are in ``CONFIGS``, the second pilot's in ``PILOT2_CONFIGS``.
     """
-    if config.resolve().parent != CONFIGS.resolve():
-        raise StepError(
-            f"the arm file must be {CONFIGS}/<arm>.yaml in the checkout, not {config}: a run"
-            " trains with the committed settings only"
-        )
+    folder = config.resolve().parent
+    if folder == CONFIGS.resolve():
+        return STUDY
+    if folder == PILOT2_CONFIGS.resolve():
+        return PILOT2
+    raise StepError(
+        f"the arm file must be {CONFIGS}/<arm>.yaml or {PILOT2_CONFIGS}/<arm>.yaml in the"
+        f" checkout, not {config}: a run trains with the committed settings only"
+    )
 
 
 def set_up_logging() -> None:
@@ -392,6 +433,7 @@ class Run:
     run_dir: Path
     info: dict[str, Any]
     started: float
+    study: str = STUDY  # the pilot, or the second pilot (PILOT2)
 
     def save(self) -> None:
         """Write run.json as it stands."""
@@ -429,20 +471,41 @@ def start(state: Progress, started: float) -> Run:
     gpu = gpu_facts()
     if not gpu.get("gpu"):
         raise StepError("no CUDA GPU: submit this as a GPU job (scripts/slurm/train.sbatch)")
-    check_config_folder(args.config)
+    study = check_config_folder(args.config)
     arm = load_arm(args.config)
     resolved = resolve_config(args.config)
     if resolved.sha256 != arm.sha256:  # the files changed between the two reads
         raise StepError(f"{args.config.name} changed while it was read")
+    if (arm.shared.validation is not None) != (study == PILOT2):
+        raise StepError(
+            f"{args.config}: the second pilot's train.yaml, and only it, holds the validation"
+            ' block (pilot follow-up checks, section "The second pilot")'
+        )
+    if study == PILOT2 and arm.arm not in PILOT2_ARMS:
+        raise StepError(
+            f"the second pilot trains {' and '.join(PILOT2_ARMS)} only, not {arm.arm} (pilot"
+            ' follow-up checks, section "The second pilot", bullet "What")'
+        )
+    if args.allow_dirty and (study == PILOT2 or arm.arm == CPG_NOREF):
+        raise StepError(
+            "--allow-dirty is for the first pilot's debugging only: a run of the follow-up"
+            ' checks comes from a clean checkout at the newest release (section "Order", point 3)'
+        )
+    if args.timing and study != STUDY:
+        raise StepError(
+            "the second pilot has no timing run: check F5 stands as the pilot read it (pilot"
+            ' follow-up checks, section "The second pilot", bullet "Checks first")'
+        )
     if args.timing and (arm.arm, args.round, args.fold) != TIMING_RUN:
         raise StepError(
             "the timing run of check F5 is CPG's round 1, fold 1 (pilot protocol, section"
             f' "Training", bullet "Check F5"), not {arm.arm} round {args.round}, fold'
             f" {args.fold}"
         )
-    allowed = release_guard(git, arm.arm, args.round, args.fold)
+    allowed = release_guard(git, arm.arm, args.round, args.fold, study)
     workspace = get_workspace()
-    if not args.timing and (arm.arm, args.round, args.fold) == RULES_FOLD_RUN:
+    rules_fold_run = study == STUDY and (arm.arm, args.round, args.fold) == RULES_FOLD_RUN
+    if not args.timing and rules_fold_run:
         unreadable = earlier_readings(workspace).unreadable
         if unreadable:  # stage 8 could not tell which run read the rules and F5
             raise StepError(
@@ -456,7 +519,7 @@ def start(state: Progress, started: float) -> Run:
     if args.timing:
         run_dir = workspace.derived / TIMING / f"run-{job}"
     else:
-        run_dir = workspace.runs / STUDY / run_name(arm.arm, args.round, args.fold)
+        run_dir = workspace.runs / study / run_name(arm.arm, args.round, args.fold, study)
     run_dir.mkdir(parents=True, exist_ok=False)
     state.run_dir = run_dir
     if not args.timing:  # the timing run writes its run.json only
@@ -465,6 +528,7 @@ def start(state: Progress, started: float) -> Run:
     info: dict[str, Any] = {
         "run_id": run_dir.name,
         "step": STEP,
+        "study": study,
         "arm": arm.arm,
         "round": args.round,
         "fold": args.fold,
@@ -507,7 +571,7 @@ def start(state: Progress, started: float) -> Run:
         "results": {},
     }
     state.info = info
-    run = Run(args, job, arm, workspace, config, voxtral, run_dir, info, started)
+    run = Run(args, job, arm, workspace, config, voxtral, run_dir, info, started, study)
     run.save()
     what = "the timing run of check F5 for" if args.timing else "training"
     logger.info(
@@ -558,8 +622,17 @@ def read_people(run: Run) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def read_pins(run: Run) -> Pins:
-    """Stage 2: labels, partitions, the four caches with their checks, z and the embargo."""
+    """Stage 2: labels, partitions, the four caches with their checks, z and the embargo.
+
+    The second pilot keeps only the labels of the fold-run's training participants, right
+    after they are read: its job reads no test label (pilot follow-up checks, section "The
+    second pilot", bullet "Stopping point"), and the held-out participants are training
+    participants.
+    """
     labels, partitions = read_people(run)
+    if run.study == PILOT2:
+        training = training_people(partitions, run.args.round, run.args.fold)
+        labels = labels.loc[list(training)]
     run.info["inputs"].update(
         labels=dict(run.config["labels"]), partitions=dict(run.config["partitions"])
     )
@@ -683,6 +756,9 @@ class Setup:
     width: int
     stats: ViewStats | None
     total_steps: int
+    # The second pilot: the held-out participants of the fold-run with their labels, which
+    # pick the stopping point; None in the pilot, which holds out no one.
+    held_out: dict[int, int] | None = None
 
 
 def stats_record(stats: ViewStats) -> dict[str, Any]:
@@ -739,6 +815,47 @@ def set_up(run: Run, pins: Pins) -> Setup:
             "seed": bag_seed,
         },
     }
+    validation = shared.validation
+    if validation is not None:  # the second pilot's held-out draw
+        run.info["seeds"]["validation"] = {
+            "stream": f'runinfo.item_seed({round_seed}, "{VALIDATION_STREAM}", {args.fold})',
+            "seed": validation_seed(round_seed, args.fold),
+        }
+    # Who trains, before the model is built. The second pilot holds out a share of each group
+    # of label and gender: they never train and give no bag, so none starts the running
+    # statistics; their AUROC needs both classes, so a draw without one stops here.
+    people = training_people(pins.partitions, args.round, args.fold)
+    held_out = None
+    if validation is not None:
+        drawn = held_out_people(
+            people, pins.labels, validation.share, run.info["seeds"]["validation"]["seed"]
+        )
+        held_out = {session: int(pins.labels.loc[session, "label"]) for session in drawn.sessions}
+        people = tuple(session for session in people if session not in held_out)
+        positive = sum(held_out.values())
+        run.results["validation"] = {
+            "share": validation.share,
+            "held_out": len(drawn.sessions),
+            "positive": positive,
+            "negative": len(held_out) - positive,
+            "groups": drawn.groups,
+        }
+        run.save()
+        if not 0 < positive < len(held_out):
+            raise StepError(
+                f"the held-out participants hold {positive} positive and"
+                f" {len(held_out) - positive} negative: their AUROC needs both classes, so the"
+                " run stops before it trains"
+            )
+        groups = ", ".join(
+            f"{name} {counts['held_out']} of {counts['size']}"
+            for name, counts in drawn.groups.items()
+        )
+        logger.info(
+            f"inner validation: {len(drawn.sessions)} of {len(people) + len(drawn.sessions)}"
+            f" training participants held out ({positive} positive), within label and gender:"
+            f" {groups}; they never train"
+        )
     seed_everything(seed)
     snapshot = local_snapshot(run.voxtral, run.workspace.hf_home)
     run.info["inputs"]["voxtral"] = snapshot_record(run.voxtral, snapshot)
@@ -768,7 +885,6 @@ def set_up(run: Run, pins: Pins) -> Setup:
         f" {ANSWERS[0]} {answer_ids[0]}, {ANSWERS[1]} {answer_ids[1]}"
     )
 
-    people = training_people(pins.partitions, args.round, args.fold)
     labels = {session: int(pins.labels.loc[session, "label"]) for session in people}
     manifest = pins.caches["x0"].manifest
     segments = manifest.loc[manifest["session"].isin(people), ["segment", "session"]]
@@ -835,6 +951,7 @@ def set_up(run: Run, pins: Pins) -> Setup:
         width=width,
         stats=stats,
         total_steps=total,
+        held_out=held_out,
     )
 
 
@@ -898,6 +1015,8 @@ def train(run: Run, setup: Setup) -> list[dict[str, Any]]:
                         f" skipped {record.skipped}, {record.seconds:.2f} s"
                     )
                 logger.info(epoch_line(arm, epoch, rule_measures(lines[first:], arm.shared)))
+                if arm.shared.validation is not None:  # the second pilot: each epoch's weights
+                    save_epoch(run, setup, epoch)
     finally:  # also when a step stops the run: the counts so far go into run.json
         run.results["training"] = {
             "steps_done": step,
@@ -915,25 +1034,47 @@ def train(run: Run, setup: Setup) -> list[dict[str, Any]]:
 # Stages 6 and 7: the hand-over and the scores ---------------------------------------------------
 
 
+def save_epoch(run: Run, setup: Setup, epoch: int) -> None:
+    """The second pilot: the trained weights at the end of an epoch, in their own folder.
+
+    Pilot follow-up checks, section "The second pilot", bullet "Stopping point". Saving reads
+    the weights and changes nothing, so the next epoch trains on as if no save were made.
+    """
+    folder = SAVED.format(epoch)
+    sha256 = save_adapter(setup.trainable.model, run.run_dir / folder)
+    run.info.setdefault("outputs", {})[f"{folder}/{ADAPTER_FILE}"] = sha256
+    run.info["model"].setdefault("saved_sha256", {})[str(epoch)] = sha256
+    run.save()
+    logger.info(f"saved: {folder}/{ADAPTER_FILE} at the end of epoch {epoch}, SHA-256 {sha256}")
+
+
 def save_and_release(run: Run, setup: Setup) -> None:
-    """Stage 6: the weights saved, the training part timed, the training model released."""
-    folder = run.run_dir / ADAPTER
-    sha256 = save_adapter(setup.trainable.model, folder)
+    """Stage 6: the weights saved, the training part timed, the training model released.
+
+    The second pilot saved each epoch's weights as it ended (``save_epoch``), the last one
+    included, so it saves nothing more here.
+    """
+    saved = run.arm.shared.validation is None
+    if saved:
+        sha256 = save_adapter(setup.trainable.model, run.run_dir / ADAPTER)
     synchronise()
     hours = (time.monotonic() - run.started) / 3600
     peak = peak_memory_gb()
     released = release_training(setup.trainable, setup.optimiser, setup.watch)
     reset_peak_memory()
-    run.info["model"]["adapter_sha256"] = sha256
     run.results["hours"] = {"training": hours}
     run.results["peak_gpu_memory_gb"] = {"training": peak}
     run.results["released"] = released
-    run.info["outputs"] = {f"{ADAPTER}/{ADAPTER_FILE}": sha256}
+    what = f"{SAVED.format(run.arm.shared.epochs)}/{ADAPTER_FILE}, the last of each epoch's"
+    if saved:
+        run.info["model"]["adapter_sha256"] = sha256
+        run.info["outputs"] = {f"{ADAPTER}/{ADAPTER_FILE}": sha256}
+        what = f"{ADAPTER}/{ADAPTER_FILE}, SHA-256 {sha256}"
     run.save()
     left = released["allocated_bytes"]
     logger.info(
-        f"saved: {ADAPTER}/{ADAPTER_FILE}, SHA-256 {sha256}; training {hours:.3f} h from the"
-        f" job's start; peak GPU memory {peak} GB; released, with"
+        f"saved: {what}; training {hours:.3f} h from the job's start; peak GPU memory {peak} GB;"
+        f" released, with"
         f" {'no GPU' if left is None else f'{left:,} bytes left allocated on the GPU'}"
     )
 
@@ -990,6 +1131,9 @@ def score(run: Run, pins: Pins, setup: Setup, state: Progress) -> None:
         segments[view] = sorted(map(str, manifest.loc[manifest["session"].isin(test), "segment"]))
     snapshot = local_snapshot(run.voxtral, run.workspace.hf_home)
     caches = {view: pins.caches[view] for view in views}
+    if setup.held_out is not None:  # the second pilot: every saved epoch, then the choice
+        score_epochs(run, pins, setup, state, test, segments, snapshot, clock)
+        return
     clips = sum(map(len, segments.values()))
     logger.info(
         f"scoring: numerics back to the caches' settings; the embargo holds; the saved weights"
@@ -1052,7 +1196,167 @@ def score(run: Run, pins: Pins, setup: Setup, state: Progress) -> None:
         )
 
 
-# Stage 8: the checks and rules ------------------------------------------------------------------
+def write_scores(path: Path, table: pd.DataFrame) -> str:
+    """Write a table of scores and read it back bit for bit; return its SHA-256."""
+    table.to_parquet(path, index=False)
+    sha256 = sha256_file(path)
+    back = pd.read_parquet(path)
+    if (
+        tuple(back.columns) != SCORE_COLUMNS
+        or not back.equals(table)
+        or [z.hex() for z in back["z"]] != [z.hex() for z in table["z"]]
+    ):
+        raise StepError(f"{path.name} does not read back as written")
+    return sha256
+
+
+def release_scoring(epoch: int) -> None:
+    """Free the previous epoch's scoring model before the next one loads, and check it.
+
+    Two scoring models would not fit on one GPU of 16 GB: the one that ``score_fold``
+    built goes when it returns, and this collects what is left and refuses to go on while
+    more than ``training.MAX_LEFT_BYTES`` stay allocated on the GPU.
+    """
+    gc.collect()
+    if torch.cuda.is_available():
+        synchronise()
+        torch.cuda.empty_cache()
+        left = int(torch.cuda.memory_allocated())
+        if left > MAX_LEFT_BYTES:
+            raise StepError(
+                f"{left:,} bytes stay allocated on the GPU before epoch {epoch}'s scoring model"
+                " loads: the previous one was not freed"
+            )
+
+
+def stopping_point(aurocs: Mapping[int, Fraction]) -> int:
+    """The epoch whose held-out AUROC is highest; of epochs that tie, the earliest.
+
+    Pilot follow-up checks, section "The second pilot", bullet "Stopping point"
+    (``validation.tie``: earlier_epoch). The AUROCs are exact, so a tie is a true tie.
+    """
+    if not aurocs:
+        raise ValueError("a stopping point needs at least one scored epoch")
+    best = max(aurocs.values())
+    return min(epoch for epoch, value in aurocs.items() if value == best)
+
+
+def score_epochs(
+    run: Run,
+    pins: Pins,
+    setup: Setup,
+    state: Progress,
+    test: set[int],
+    segments: Mapping[str, Sequence[str]],
+    snapshot: Path,
+    clock: float,
+) -> None:
+    """Stage 7 of the second pilot: each saved epoch scores, then the stopping point.
+
+    Pilot follow-up checks, section "The second pilot", bullet "Stopping point": the weights
+    of each epoch (``SAVED``) score the test fold on x0 and rev and the held-out
+    participants on ``validation.view``, in one scoring model per epoch, by the pilot's
+    scoring code (``score_fold``). Each epoch's test scores go to ``EPOCH_SCORES`` and its
+    held-out scores to ``HELD_OUT_SCORES``. The held-out participants' scores are their
+    mean z (evaluation.person_scores), and their AUROC counts ties as one half
+    (evaluation.fold_auroc), with the labels of training participants only. The epoch with
+    the highest AUROC is the stopping point (``stopping_point``), and its test scores are
+    written again as scores.parquet, which the analysis reads as it reads the pilot's.
+    """
+    validation = run.arm.shared.validation
+    held_out = setup.held_out
+    if validation is None or held_out is None:
+        raise ValueError("only the second pilot's runs score each saved epoch")
+    if test & set(held_out):
+        raise StepError("a participant of the test fold is also held out for validation")
+    view = validation.view
+    manifest = pins.caches[view].manifest
+    held = sorted(map(str, manifest.loc[manifest["session"].isin(held_out), "segment"]))
+    asked = {name: list(found) for name, found in segments.items()}
+    asked[view] = sorted([*asked[view], *held])
+    caches = {name: pins.caches[name] for name in asked}
+    views = list(segments)
+    clips = sum(map(len, asked.values()))
+    logger.info(
+        f"scoring: numerics back to the caches' settings; the embargo holds; the weights of each"
+        f" of the {run.arm.shared.epochs} epochs score {len(test)} participants of fold"
+        f" {run.args.fold} on {', '.join(views)} and the {len(held_out)} held-out participants"
+        f" on {view}: {clips:,} clips per epoch, one clip per call"
+    )
+    labels = pd.Series(held_out, dtype=np.int64).sort_index()
+    epochs: dict[str, Any] = {}
+    aurocs: dict[int, Fraction] = {}
+    tables: dict[int, pd.DataFrame] = {}
+    results = run.results
+    for epoch in range(1, run.arm.shared.epochs + 1):
+        if epoch > 1:
+            release_scoring(epoch)
+        table, summary = score_fold(
+            snapshot,
+            run.run_dir / SAVED.format(epoch),
+            caches,
+            asked,
+            setup.prompts,
+            setup.answer_ids,
+            setup.width,
+            state,
+        )
+        non_finite = int((~np.isfinite(table["z"].to_numpy())).sum())
+        epochs[str(epoch)] = {"lm_watch_scoring": summary, "non_finite_z": non_finite}
+        results.setdefault("validation", {})["epochs"] = epochs
+        run.save()
+        if summary["flagged"] or non_finite:
+            raise StepError(
+                f"epoch {epoch}: the scoring watch flagged {len(summary['flagged'])} parts and"
+                f" {non_finite} scores are not finite: no score of this epoch is written, and the"
+                " run ends failed, so that nothing of its folder is read; it goes again from the"
+                ' start (pilot protocol, section "Training", bullet "Scoring")'
+            )
+        in_test = table["session"].isin(test).to_numpy()
+        test_table = table.loc[in_test].reset_index(drop=True)
+        held_table = table.loc[~in_test].reset_index(drop=True)
+        if set(held_table["view"]) != {view} or set(held_table["session"]) != set(held_out):
+            raise StepError(f"epoch {epoch}: the held-out scores are not those of {view} alone")
+        auroc = fold_auroc(person_scores(held_table, view), labels)
+        aurocs[epoch] = auroc
+        tables[epoch] = test_table
+        epochs[str(epoch)] |= {
+            "auroc": float(auroc),
+            "auroc_exact": [auroc.numerator, auroc.denominator],
+            "scores_sha256": write_scores(run.run_dir / EPOCH_SCORES.format(epoch), test_table),
+            "validation_sha256": write_scores(
+                run.run_dir / HELD_OUT_SCORES.format(epoch), held_table
+            ),
+            "z": {
+                name: label_free(test_table.loc[test_table["view"] == name, "z"].to_numpy())
+                for name in views
+            },
+        }
+        run.info["outputs"][EPOCH_SCORES.format(epoch)] = epochs[str(epoch)]["scores_sha256"]
+        run.info["outputs"][HELD_OUT_SCORES.format(epoch)] = epochs[str(epoch)]["validation_sha256"]
+        run.save()
+        logger.info(
+            f"epoch {epoch}: held-out AUROC on {view} {float(auroc):.4f}"
+            f" ({labels.sum()} positive, {len(labels) - labels.sum()} negative participants);"
+            f" scoring watch: {len(summary['flagged'])} of {summary['parts']} parts flagged"
+        )
+    chosen = stopping_point(aurocs)
+    sha256 = write_scores(run.run_dir / SCORES, tables[chosen])
+    if sha256 != epochs[str(chosen)]["scores_sha256"]:
+        raise StepError(f"{SCORES} is not byte for byte {EPOCH_SCORES.format(chosen)}")
+    synchronise()
+    hours = (time.monotonic() - clock) / 3600
+    results["validation"]["chosen_epoch"] = chosen
+    results["non_finite_z"] = 0
+    results["hours"]["scoring"] = hours
+    results["peak_gpu_memory_gb"]["scoring"] = peak_memory_gb()
+    results["z"] = epochs[str(chosen)]["z"]
+    run.info["outputs"][SCORES] = sha256
+    run.save()
+    logger.info(
+        f"stopping point: epoch {chosen}, the highest held-out AUROC (of epochs that tie, the"
+        f" earliest); {SCORES} holds its test scores; scoring {hours:.3f} h"
+    )
 
 
 def read_metrics(path: Path, lines: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1183,8 +1487,13 @@ def rule_readings(
     dirty: bool = False,
     released: bool = False,
     segments: int | None = None,
+    study: str = STUDY,
 ) -> dict[str, Any]:
     """Which verdicts the protocol reads on a run beside check F1, and where they were read.
+
+    In the second pilot (``study`` PILOT2) check F2 reads every CPG run and nothing else is
+    read: m and the epochs stay, and F5 stands as the pilot read it (pilot follow-up
+    checks, section "The second pilot", bullets "Settings" and "Checks first").
 
     Check F2 reads every CPG run. The gain-alive rule, the 4-epoch rule and check F5 are
     read once, on the first CPG run of round 1, fold 1 that finishes, and F5 alone again
@@ -1228,7 +1537,7 @@ def rule_readings(
         "f5_read_on": None,
         "cannot_tell": None,
     }
-    if (arm, round_number, fold) != RULES_FOLD_RUN:
+    if study != STUDY or (arm, round_number, fold) != RULES_FOLD_RUN:
         return readings
     if earlier is None:
         raise ValueError("a run of CPG's round 1, fold 1 needs the record of the others")
@@ -1261,6 +1570,7 @@ def rules_lines(
     *,
     rules_fold_run: bool = False,
     withheld: str | None = None,
+    study: str = STUDY,
 ) -> list[str]:
     """The log lines of check F1, the gain-alive share, the 4-epoch rule and the hours of F5.
 
@@ -1316,6 +1626,8 @@ def rules_lines(
         read = f": {'fires' if falling['fires'] else 'does not fire'}"
     elif rules_fold_run:
         read = f" (the rule {unread})"
+    elif study != STUDY:
+        read = " (the second pilot reads no rule)"
     else:
         read = " (the rule reads CPG's round 1, fold 1 only)"
     if "ce_part" in falling:
@@ -1346,7 +1658,9 @@ def rules_lines(
             f" {'passes' if f5['passes'] else 'FAILS'}"
         )
     elif f5 is not None:
-        if not rules_fold_run:
+        if study != STUDY:
+            note = "check F5 stands as the first pilot read it"
+        elif not rules_fold_run:
             note = "check F5 reads CPG's round 1, fold 1 only"
         elif cannot_tell is not None:
             note = f"no F5 verdict here: this run cannot tell which run read F5, as {cannot_tell}"
@@ -1367,7 +1681,8 @@ def finish(run: Run, lines: Sequence[Mapping[str, Any]]) -> None:
     three_views = len(run.arm.views) == 3  # check F5 times a three-view run (B1 or CPG)
     hours = run.results["hours"]["training"] if three_views else None
     args = run.args
-    rules_fold_run = (run.arm.arm, args.round, args.fold) == RULES_FOLD_RUN
+    # Only the first pilot reads the rules: the second reads check F1 and F2 alone.
+    rules_fold_run = run.study == STUDY and (run.arm.arm, args.round, args.fold) == RULES_FOLD_RUN
     released = at_release(run.info["git"])
     readings = rule_readings(
         run.arm.arm,
@@ -1377,6 +1692,7 @@ def finish(run: Run, lines: Sequence[Mapping[str, Any]]) -> None:
         dirty=args.allow_dirty,
         released=released,
         segments=run.results["sampler"]["max_segments_per_epoch"],
+        study=run.study,
     )
     measures = rule_measures(back, run.arm.shared, hours, **{key: readings[key] for key in READS})
     run.results["rule_readings"] = readings
@@ -1390,7 +1706,9 @@ def finish(run: Run, lines: Sequence[Mapping[str, Any]]) -> None:
         withheld = "a run with --allow-dirty makes no reading"
     elif released:
         withheld = "a run at a release tag makes no first reading, as the settings froze after it"
-    for line in rules_lines(measures, readings, rules_fold_run=rules_fold_run, withheld=withheld):
+    for line in rules_lines(
+        measures, readings, rules_fold_run=rules_fold_run, withheld=withheld, study=run.study
+    ):
         logger.info(line)
     cap = run.results["sampler"]["max_segments_per_epoch"]
     logger.info(f"run: {run.relative}")
@@ -1475,6 +1793,7 @@ def smoke_bag_pass(run: Run, setup: Setup, bag: Bag) -> dict[str, Any]:
                 [bag.label],
                 setup.stats.x0,
                 setup.stats.x1,
+                reference=arm.reference,
             )
             term = term + arm.lambda_g * soft_hinge(g, shared.gain.margin, shared.gain.softness)[0]
             gain_term = True

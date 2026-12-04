@@ -19,7 +19,9 @@ z of all of a bag's clips and each clip's CE counts one quarter. A bag's loss is
 0.25 CE(x1) + 0.5 CE(x2) + λG · the soft hinge of its gain; a step's loss is the mean of its
 bags' losses, so each bag's part goes into its backward pass divided by the number of bags
 and multiplied by the loss scale. B1 is CPG with λG = 0: it computes the gain and its running
-statistics, which it logs, without training on them. The overflow watch reads every forward
+statistics, which it logs, without training on them. The follow-up arm ``cpg_noref`` is CPG
+whose gain leaves out the reference (``ArmConfig.reference``; pilot follow-up checks, section
+"CPG without its reference"); it logs what CPG logs. The overflow watch reads every forward
 call, is paused in the backward pass and is read once per step; a flag, or a z or a loss
 that is not finite, stops the run before the update. Then the gradients are unscaled and
 clipped to a joint norm of 1.0, and the scaler steps AdamW, unless a gradient overflowed:
@@ -743,7 +745,9 @@ def train_step(
     of the bag's loss, divided by the number of bags and scaled, with the watch paused. A
     bag's loss is CE(x0) + 0.25 CE(x1) + 0.5 CE(x2) + λG · soft hinge(G_b), each CE the mean
     over the bag's clips; the gain uses the running statistics from before the step, and
-    while λG is 0 (B1, and CPG's step 0) it is computed but not trained on. Then the watch
+    while λG is 0 (B1, and CPG's step 0) it is computed but not trained on. ``cpg_noref``
+    trains as CPG with the gain G_b = (2y − 1)·ẑ0, without the reference (the arm's
+    ``reference``; pilot follow-up checks, section "CPG without its reference"). Then the watch
     is read; the gradients are unscaled and clipped to a joint norm of
     ``grad_clip_norm``; the scaler steps AdamW or skips the update after an overflow, and
     updates its scale; the schedule moves on. The running statistics of both views update
@@ -839,7 +843,14 @@ def train_step(
                 if stats is not None and weight_g is not None:
                     if z1_bar is None:
                         raise StepError(f"{where}: the gain needs x1 before x0")
-                    g = gain(z0_bar.reshape(1), z1_bar.reshape(1), [bag.label], stats.x0, stats.x1)
+                    g = gain(
+                        z0_bar.reshape(1),
+                        z1_bar.reshape(1),
+                        [bag.label],
+                        stats.x0,
+                        stats.x1,
+                        reference=arm.reference,
+                    )
                     hinge = soft_hinge(g, settings.margin, settings.softness)[0]
                     hinges.append(float(hinge.detach()))
                     if weight_g > 0.0:
@@ -877,7 +888,15 @@ def train_step(
     else:
         z1_bar_all = torch.stack(z1_bars)
         measures = step_measures(
-            labels, z0_bar_all, z1_bar_all, z0_all, stats.x0, stats.x1, weight_g, settings
+            labels,
+            z0_bar_all,
+            z1_bar_all,
+            z0_all,
+            stats.x0,
+            stats.x1,
+            weight_g,
+            settings,
+            reference=arm.reference,
         )
         after = stats.update(z0_bar_all, z1_bar_all)
 
@@ -1285,7 +1304,8 @@ def rule_measures(
 
     - ``epochs``: per epoch, its steps, skipped steps and minutes, the means of the loss
       and its parts, and, for B1 and CPG, the active shares (all bags, by class and by
-      whether the words were right), the clamp's share, how often σ sat at its floor, the
+      whether the words were right), the clamp's share (for ``cpg_noref``, whose gain has
+      no clamp, simply the share of words-wrong bags), how often σ sat at its floor, the
       measured mean and spread of the bag means beside the average μ and σ, |z0|/|z1| and
       the pushes.
     - ``f1``: skipped steps (total and longest run), the lowest loss scale, losses that are
