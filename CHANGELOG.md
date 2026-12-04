@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The analyses of the follow-up checks, as fixed in `docs/pilot_followup.md`, and their library `followup.py`. `evaluate_noref.py` (CPU job `scripts/slurm/evaluate_noref.sbatch`) reads `cpg_noref`'s 10 runs beside the pilot's 30 kept runs: every arm's fold AUROCs on `x0` and `rev`, exact, D = CPG − `cpg_noref`, E = `cpg_noref` − B1 and `cpg_noref` − B0, paired, with 80% and 95% intervals and standard errors from 10,000 draws (seed 113), the reading on `x0` compared exactly, and the gain-alive share of the 10 runs with check F2's window, not judged. `evaluate_pilot2.py` (CPU job `scripts/slurm/evaluate_pilot2.sbatch`) reads the second pilot's 20 runs: it recomputes each saved epoch's held-out AUROC and each chosen epoch against the run's record, reads checks F1 to F3 first (a failed F2 or F3 is reported and the rule is not read), then Δ = CPG − B0 at the stopping point with the pilot's rule and the page's reading, each trained arm minus the zero-shot arm, and, reported only, every saved epoch's numbers, how often each epoch was chosen and the rule with the untrained model as a fourth candidate (draws from seed 114). Both have the analysis job's guards, check every pin before any score is read, and write their tables through the table writer that refuses identifiers. `scripts/list_followup_runs.py noref|pilot2` prints each check's `runs:` block of pins on a login node. Their tests run on synthetic workspaces and check the numbers against the pilot analysis job and against independent computations with scikit-learn.
+
 ## [0.1.3] - 2026-12-04
 
 ### Added
