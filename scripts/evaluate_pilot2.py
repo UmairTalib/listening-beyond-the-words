@@ -18,25 +18,32 @@ Stages, in one process:
      every key checked; all 20 runs pinned. Then the run folder and run.json (running).
   2. The pins, before any score is read: each run's run.json and scores.parquet by their
      SHA-256, the rules of evaluation.kept_run, the record a run of the second pilot
-     (followup.pinned_run); each pinned run the earliest done run of its fold-run that
-     counts. Each record must list every saved epoch's scores and held-out scores with
-     their SHA-256, and its scores.parquet must be its chosen epoch's.
+     (followup.pinned_run); each pinned run the run of its fold-run that counts: of the
+     runs of one release the earliest, and a rerun from a newer release, after a code
+     fault, replaces the first (followup.other_runs); the others are reported. Each
+     record must list every saved epoch's scores and held-out scores with their SHA-256,
+     each file there and matching it, and its scores.parquet must be its chosen epoch's.
   3. The pinned labels, checked (evaluation.checked_labels), and the partitions; then the
      draws (evaluation.draw_counts, from runinfo.item_seed(114, "pilot2", "bootstrap")).
-  4. The scores: the zero-shot scores; each run's chosen test scores, each saved epoch's
-     test scores and held-out scores (followup.read_scores). Each epoch's held-out AUROC is
-     recomputed and must equal the run's record, and so must its chosen epoch.
-  5. Checks first: F1 on every run, F2 on every CPG run (evaluation.f2_reading), F3 on B0's
-     mean AUROC on x0; F4 and F5 stand as the pilot read them. A failed F2 or F3 is
-     reported as a finding: the checks table is written and the rule is not read.
-  6. The numbers at the stopping point: each arm's AUROC on x0 and rev in every fold-run,
-     exact, and on every resample; Δ = CPG − B0 and each trained arm minus the zero-shot
-     arm, paired; the pilot's rule (evaluation.outcome) and its reading
+  4. The scores of the zero-shot arm and of B0: each run's chosen test scores, each saved
+     epoch's test scores and held-out scores (followup.read_scores, on the bytes whose
+     SHA-256 was checked). Each epoch's held-out participants must be the same, as many
+     of each label as the record counts; each held-out AUROC is recomputed and must equal
+     the record's, and so must the chosen epoch.
+  5. Checks first: F1 on every run, F2 on every CPG run (evaluation.f2_reading, from the
+     records alone), F3 on B0's mean AUROC on x0; F4 and F5 stand as the pilot read them.
+     A failed F2 or F3 is reported as a finding: the checks, folds and summary tables of
+     the zero-shot arm and B0 are written, no score of CPG is read and the rule is not read.
+  6. CPG's scores, read and checked as B0's, its held-out participants the same as B0's
+     in each fold-run. The numbers at the stopping point: each arm's AUROC on x0 and rev in
+     every fold-run, exact, and on every resample; Δ = CPG − B0 and each trained arm minus
+     the zero-shot arm, paired; the pilot's rule (evaluation.outcome) and its reading
      (followup.pilot2_reading). Also reported, descriptive: each arm's AUROC and Δ at every
      saved epoch, with Δ's intervals, and how often each epoch was chosen; the same rule
      with the untrained model as a fourth candidate (epoch 0, the pinned zero-shot scores,
      which wins a tie).
-  7. The tables (reports.write_table), then run.json (done).
+  7. The tables (reports.write_table), the limits that the rules page prints with them,
+     then run.json (done).
 
 Writes $LBW_WORKSPACE/derived/pilot2/run-<job id>/ with
   pilot2_checks.csv   F1 to F5, F2 per CPG run and pooled
@@ -45,8 +52,9 @@ Writes $LBW_WORKSPACE/derived/pilot2/run-<job id>/ with
   pilot2_summary.csv  per number and view: the mean over the 10 fold-runs and its exact
                       fraction, each round's mean, the 80% and 95% intervals and, for a
                       difference, its standard error
-  pilot2_outcome.csv  Δ on x0 and rev, exact, the outcome, the protocol's decision and the
-                      reading; and the same with the untrained model as a fourth candidate
+  pilot2_outcome.csv  Δ on x0 and rev, exact, the outcome and the reading (no decision: the
+                      pilot's stays Go); and the same with the untrained model as a fourth
+                      candidate
   pilot2_epochs.csv   per saved epoch and view: B0's and CPG's mean AUROC, Δ with its 80%
                       and 95% intervals, and how often each arm chose the epoch
   run.json            commit and tags, the configs' SHA-256, the pins, the bootstrap's seed,
@@ -58,7 +66,7 @@ and counts.
 
 import contextlib
 import hashlib
-import json
+import io
 import os
 import socket
 import sys
@@ -75,7 +83,6 @@ import yaml
 from listening_beyond_words.clips import load_pinned_labels, load_pinned_partitions
 from listening_beyond_words.config import read_settings
 from listening_beyond_words.evaluation import (
-    DECISIONS,
     GREEN_BEATS,
     RED,
     checked_labels,
@@ -83,11 +90,9 @@ from listening_beyond_words.evaluation import (
     draws_sha256,
     f2_reading,
     fold_auroc,
-    kept_run,
     outcome,
     person_scores,
     printed,
-    run_order,
 )
 from listening_beyond_words.followup import (
     PILOT2,
@@ -99,6 +104,7 @@ from listening_beyond_words.followup import (
     Number,
     Pilot2Settings,
     auroc_number,
+    other_runs,
     pilot2_reading,
     pinned_run,
     read_scores,
@@ -129,7 +135,6 @@ EVALUATE = Path("configs/pilot2/evaluate.yaml")
 STEP = "pilot2"
 PACKAGES = ("numpy", "pandas", "scipy", "pyarrow", "pyyaml", PACKAGE)
 ORDER = 'pilot follow-up checks, section "Order"'
-RUNS_FOLDER = "runs/pilot2"
 EPOCH_SCORES = "scores-epoch{}.parquet"
 HELD_OUT_SCORES = "validation-epoch{}.parquet"
 CHECKS_TABLE = "pilot2_checks.csv"
@@ -142,6 +147,17 @@ STANDS = "stands as the first pilot read it"
 NOT_APPLICABLE = "not applicable"
 VALIDATED = "the validated stopping point"
 UNTRAINED = "the untrained model as a fourth candidate (also reported)"
+# Printed with the tables (pilot follow-up checks, section "The second pilot", bullet "Limits").
+LIMITS = (
+    "post hoc: the check was chosen after the pilot's results, on the same participants; the"
+    " pilot's outcome and decision stand",
+    "limits: about 23 held-out participants choose each stopping point, which is noisy, as the"
+    " study design says; the numbers at every epoch show what the choice hides",
+    "limits: a run trains on 15% fewer participants than the pilot's, so its numbers are not"
+    " the pilot's with one change",
+    "limits: an earlier epoch's weights come from a run whose learning rate had not yet"
+    " fallen to 0",
+)
 
 
 @dataclass
@@ -244,10 +260,12 @@ def start(state: Progress) -> Job:
 # Stage 2: the pins -------------------------------------------------------------------------------
 
 
-def epoch_files(run: Kept, saved: tuple[int, ...]) -> dict[int, dict[str, Any]]:
+def epoch_files(root: Path, run: Kept, saved: tuple[int, ...]) -> dict[int, dict[str, Any]]:
     """Each saved epoch's recorded files and held-out AUROC, from the run's own record.
 
-    The record is pinned by its SHA-256, so the SHA-256 that it lists pin the epoch files.
+    The record is pinned by its SHA-256, so the SHA-256 that it lists pin the epoch files;
+    each file must be there and match it, which the pin stage checks before any score is
+    read, and every reading checks again on the bytes that it reads.
     """
     record = run.record
     outputs = record.get("outputs") or {}
@@ -271,6 +289,13 @@ def epoch_files(run: Kept, saved: tuple[int, ...]) -> dict[int, dict[str, Any]]:
                 f"{run.run}: its run.json does not list epoch {epoch}'s scores, held-out scores"
                 " and held-out AUROC"
             )
+        for file, sha in (
+            (EPOCH_SCORES.format(epoch), scores_sha),
+            (HELD_OUT_SCORES.format(epoch), held_sha),
+        ):
+            path = root / run.run / file
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                raise StepError(f"{run.run}: its {file} is missing or does not match its run.json")
         found[epoch] = {
             "scores_sha256": scores_sha,
             "validation_sha256": held_sha,
@@ -283,35 +308,16 @@ def epoch_files(run: Kept, saved: tuple[int, ...]) -> dict[int, dict[str, Any]]:
 
 
 def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
-    """Stage 2: every pin, its files and its record; each the earliest of its fold-run."""
+    """Stage 2: every pin, its files and its record; each the run of its fold-run that counts."""
     kept: dict[tuple[str, int, int], Kept] = {}
     root = job.workspace.root
-    later: dict[str, list[str]] = {}
+    others: dict[str, list[dict[str, str]]] = {}
     for key in sorted(job.settings.runs):
         run = pinned_run(root, key, job.settings.runs[key], job.config, "", study=PILOT2)
-        epoch_files(run, job.settings.saved)
-        arm, number, fold = key
-        own = run_order(run.record, run.run)
-        for folder in sorted((root / RUNS_FOLDER).glob(f"{PILOT2}-{arm}-r{number}-f{fold}-*")):
-            name = folder.relative_to(root).as_posix()
-            if name == run.run:
-                continue
-            try:
-                record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict) or record.get("study") != PILOT2:
-                continue
-            try:
-                kept_run(record, name, arm, number, fold, job.config, "")
-            except StepError:
-                continue
-            if run_order(record, name) < own:
-                raise StepError(
-                    f"{run.run} is pinned, but {name} of the same fold-run counts and ended"
-                    ' earlier: the earlier run counts (pilot analysis, section "Runs and pins")'
-                )
-            later.setdefault(f"{arm}_r{number}f{fold}", []).append(name)
+        epoch_files(root, run, job.settings.saved)
+        found = other_runs(root, run, job.config, "", study=PILOT2)
+        if found:
+            others[f"{key[0]}_r{key[1]}f{key[2]}"] = found
         kept[key] = run
     job.info["inputs"]["runs"] = {
         f"{arm}_r{number}_f{fold}": {
@@ -323,11 +329,11 @@ def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
         }
         for (arm, number, fold), run in kept.items()
     }
-    job.results["later_runs"] = later
+    job.results["other_runs"] = others
     job.save()
     print(
         f"pins: the second pilot's {len(kept)} runs match their files and count;"
-        f" {sum(map(len, later.values()))} later runs reported, not read"
+        f" {sum(map(len, others.values()))} other runs reported, not read"
     )
     return kept
 
@@ -393,10 +399,33 @@ def draw(job: Job, people: People) -> pd.DataFrame:
 Scores = dict[tuple[str, str, str], dict[tuple[int, int], pd.Series]]
 
 
-def read_all_scores(
-    job: Job, people: People, kept: Mapping[tuple[str, int, int], Kept]
-) -> tuple[Scores, dict[tuple[str, int, int], dict[str, Any]]]:
-    """Stage 4: the zero-shot scores and every run's scores at every epoch, checked."""
+@dataclass
+class Reading:
+    """What the score stage has read so far: the zero-shot scores and the arms read."""
+
+    rows: dict[str, pd.DataFrame]
+    exact: dict[str, pd.Series]
+    labelled: set[int]
+    scores: Scores
+    choices: dict[tuple[str, int, int], dict[str, Any]]
+    held_sets: dict[tuple[int, int], frozenset[int]]
+
+    def segments_of(self, sessions: set[int], views: tuple[str, ...]) -> dict[str, dict[str, int]]:
+        """Each view's segments of these participants, as the zero-shot scores name them."""
+        return {
+            view: {
+                str(segment): int(session)
+                for segment, session in zip(
+                    self.rows[view]["segment"], self.rows[view]["session"], strict=True
+                )
+                if int(session) in sessions
+            }
+            for view in views
+        }
+
+
+def read_zeroshot(job: Job, people: People) -> Reading:
+    """Stage 4a: the zero-shot scores, which every arm's reading starts from."""
     views = job.settings.views
     table = load_zeroshot_scores(job.workspace, job.config)
     job.info["inputs"]["zeroshot_scores"] = dict(job.config["zeroshot_scores"])
@@ -411,75 +440,105 @@ def read_all_scores(
                 f" without a label and lack {len(labelled - found)} labelled ones"
             )
         exact[view] = person_scores(table, view)
-
-    def segments_of(sessions: set[int], chosen_views: tuple[str, ...]) -> dict[str, dict[str, int]]:
-        return {
-            view: {
-                str(segment): int(session)
-                for segment, session in zip(
-                    rows[view]["segment"], rows[view]["session"], strict=True
-                )
-                if int(session) in sessions
-            }
-            for view in chosen_views
-        }
-
     scores: Scores = {}
     for fold in people.folds:
         sessions = sorted(int(session) for session in fold.labels.index)
         for view in views:
-            scores.setdefault(("zeroshot", view, "chosen"), {})[fold.key] = exact[view].reindex(
-                sessions
-            )
-    choices: dict[tuple[str, int, int], dict[str, Any]] = {}
-    for key, run in kept.items():
-        arm, number, fold = key
+            values = exact[view].reindex(sessions)
+            scores.setdefault(("zeroshot", view, "chosen"), {})[fold.key] = values
+            scores.setdefault(("zeroshot", view, "untrained"), {})[fold.key] = values
+    return Reading(rows, exact, labelled, scores, {}, {})
+
+
+def read_arm(
+    job: Job,
+    people: People,
+    kept: Mapping[tuple[str, int, int], Kept],
+    arm: str,
+    reading: Reading,
+) -> None:
+    """Stage 4b: one arm's runs at their chosen epoch and at every saved epoch, checked.
+
+    Each epoch's held-out scores must hold the same training participants of the
+    fold-run, as many as the run's record counts, and the same as the other arm's run of
+    the fold-run holds out (pilot follow-up checks, section "The second pilot", bullet
+    "Who trains"). Each held-out AUROC is recomputed and must equal the record's, and so
+    must the chosen epoch. The untrained model's held-out AUROC is that of the zero-shot
+    scores of the same participants: the fourth candidate.
+    """
+    views = job.settings.views
+    root = job.workspace.root
+    for key in sorted(key for key in kept if key[0] == arm):
+        run = kept[key]
+        _, number, fold = key
         test = {int(s) for s in people.folds[(number - 1) * N_FOLDS + fold - 1].labels.index}
-        wanted = segments_of(test, views)
-        files = epoch_files(run, job.settings.saved)
-        for view, values in read_scores(job.workspace.root, run, wanted, labelled).items():
-            scores.setdefault((arm, view, "chosen"), {})[(number, fold)] = values
+        wanted = reading.segments_of(test, views)
+        files = epoch_files(root, run, job.settings.saved)
+        for view, values in read_scores(root, run, wanted, reading.labelled).items():
+            reading.scores.setdefault((arm, view, "chosen"), {})[(number, fold)] = values
         aurocs: dict[int, Fraction] = {}
+        held_set: frozenset[int] | None = None
         for epoch, entry in files.items():
             found = read_scores(
-                job.workspace.root,
+                root,
                 run,
                 wanted,
-                labelled,
+                reading.labelled,
                 file=EPOCH_SCORES.format(epoch),
                 sha256=entry["scores_sha256"],
             )
             for view, values in found.items():
-                scores.setdefault((arm, view, str(epoch)), {})[(number, fold)] = values
-            held = held_out(job, run, epoch, entry, test, labelled, segments_of)
+                reading.scores.setdefault((arm, view, str(epoch)), {})[(number, fold)] = values
+            held = held_out(job, run, epoch, entry, test, reading)
+            sessions = frozenset(int(session) for session in held.index)
+            if held_set is not None and sessions != held_set:
+                raise StepError(f"{run.run}: its epochs hold out different participants")
+            held_set = sessions
             labels = people.labels.reindex(held.index).astype("int64")
             aurocs[epoch] = fold_auroc(held, labels)
             if aurocs[epoch] != entry["auroc"]:
                 raise StepError(
                     f"{run.run}: epoch {epoch}'s held-out AUROC is not the one its run.json records"
                 )
-            if epoch == job.settings.saved[0]:
-                untrained = fold_auroc(exact["x0"].reindex(held.index), labels)
-        recorded = ((run.record.get("results") or {}).get("validation") or {}).get("chosen_epoch")
+        validation = (run.record.get("results") or {}).get("validation") or {}
+        if held_set is None:
+            raise StepError(f"{run.run}: it has no saved epoch to choose from")
+        positive = int(people.labels.reindex(sorted(held_set)).sum())
+        counted = (
+            validation.get("held_out"),
+            validation.get("positive"),
+            validation.get("negative"),
+        )
+        if counted != (len(held_set), positive, len(held_set) - positive):
+            raise StepError(
+                f"{run.run}: its held-out scores do not hold the participants it counts"
+                " (held_out, positive, negative)"
+            )
+        other = reading.held_sets.setdefault((number, fold), held_set)
+        if other != held_set:
+            raise StepError(
+                f"{run.run}: B0 and CPG of round {number}, fold {fold} hold out different"
+                " participants"
+            )
+        labels = people.labels.reindex(sorted(held_set)).astype("int64")
+        untrained = fold_auroc(reading.exact["x0"].reindex(sorted(held_set)), labels)
+        recorded = validation.get("chosen_epoch")
         if stopping_point(aurocs) != recorded:
             raise StepError(f"{run.run}: its chosen epoch is not the one its held-out AUROCs give")
         fourth = stopping_point({job.settings.untrained: untrained, **aurocs})
-        choices[key] = {"chosen": recorded, "untrained_candidate": fourth}
+        reading.choices[key] = {"chosen": recorded, "untrained_candidate": fourth}
         for view in views:
             source = (
-                scores[("zeroshot", view, "chosen")][(number, fold)]
+                reading.scores[("zeroshot", view, "chosen")][(number, fold)]
                 if fourth == job.settings.untrained
-                else scores[(arm, view, str(fourth))][(number, fold)]
+                else reading.scores[(arm, view, str(fourth))][(number, fold)]
             )
-            scores.setdefault((arm, view, "untrained"), {})[(number, fold)] = source
-    for view in views:  # the zero-shot arm is the same under every selection
-        scores[("zeroshot", view, "untrained")] = scores[("zeroshot", view, "chosen")]
+            reading.scores.setdefault((arm, view, "untrained"), {})[(number, fold)] = source
+    runs = sum(1 for key in kept if key[0] == arm)
     print(
-        f"scores: the zero-shot scores and the {len(kept)} runs' scores at every saved epoch,"
-        " each with exactly its test fold's segments, every held-out AUROC and chosen epoch"
-        " as its run.json records them"
+        f"{arm.upper()}: {runs} runs read at every saved epoch, each with exactly its test"
+        " fold's segments; every held-out AUROC and chosen epoch as its run.json records them"
     )
-    return scores, choices
 
 
 def held_out(
@@ -488,22 +547,24 @@ def held_out(
     epoch: int,
     entry: Mapping[str, Any],
     test: set[int],
-    labelled: set[int],
-    segments_of: Any,
+    reading: Reading,
 ) -> pd.Series:
     """An epoch's held-out scores: training participants of the fold-run only, on x0."""
-    path = job.workspace.root / run.run / HELD_OUT_SCORES.format(epoch)
-    table = pd.read_parquet(path)
+    file = HELD_OUT_SCORES.format(epoch)
+    data = (job.workspace.root / run.run / file).read_bytes()
+    if hashlib.sha256(data).hexdigest() != entry["validation_sha256"]:
+        raise StepError(f"{run.run}: its {file} does not match its run.json")
+    table = pd.read_parquet(io.BytesIO(data))
     sessions = {int(session) for session in table["session"]}
     if sessions & test:
         raise StepError(f"{run.run}: its held-out scores hold participants of its test fold")
-    if not sessions <= labelled:
+    if not sessions <= reading.labelled:
         raise StepError(f"{run.run}: its held-out scores hold sessions outside the pilot's")
     found = read_scores(
         job.workspace.root,
         run,
-        segments_of(sessions, ("x0",)),
-        labelled,
+        reading.segments_of(sessions, ("x0",)),
+        reading.labelled,
         file=HELD_OUT_SCORES.format(epoch),
         sha256=entry["validation_sha256"],
     )
@@ -520,6 +581,7 @@ def checks(job: Job, kept: Mapping[tuple[str, int, int], Kept], b0_x0: Number) -
     f3 = {
         "value": float(value),
         "exact": f"{value.numerator}/{value.denominator}",
+        "rounds": {f"round_{n}": float(b0_x0.mean((n,))) for n in ROUNDS},
         "bound": float(job.settings.f3_min_auroc),
         "passes": value >= job.settings.f3_min_auroc,
     }
@@ -538,7 +600,8 @@ def checks(job: Job, kept: Mapping[tuple[str, int, int], Kept], b0_x0: Number) -
         f" gain-alive share {f2['pooled']['share']:.4f}"
     )
     print(
-        f"F3: B0's mean AUROC on x0 {printed(value, (job.settings.f3_min_auroc,))}, at least"
+        f"F3: B0's mean AUROC on x0 {printed(value, (job.settings.f3_min_auroc,))} (round 1"
+        f" {float(b0_x0.mean((1,))):.4f}, round 2 {float(b0_x0.mean((2,))):.4f}), at least"
         f" {float(job.settings.f3_min_auroc):g}: {'passes' if f3['passes'] else 'FAILS'}"
     )
     print(f"F4 and F5 {STANDS}")
@@ -586,23 +649,34 @@ def checks_table(record: Mapping[str, Any]) -> pd.DataFrame:
 
 
 def numbers_at(
-    job: Job, people: People, scores: Scores, counts: pd.DataFrame, selection: str
+    job: Job,
+    people: People,
+    scores: Scores,
+    counts: pd.DataFrame,
+    selection: str,
+    arms: tuple[str, ...] | None = None,
 ) -> dict[tuple[str, str], Number]:
-    """Every arm's AUROC on each view under one selection, and the paired differences."""
+    """The arms' AUROCs on each view under one selection, and their paired differences."""
+    chosen = job.settings.arms if arms is None else arms
     found: dict[tuple[str, str], Number] = {}
     for view in job.settings.views:
-        for arm in job.settings.arms:
+        for arm in chosen:
             found[(f"auroc_{arm}", view)] = auroc_number(
                 arm, view, people.folds, scores[(arm, view, selection)], counts
             )
         for first, second in job.settings.differences:
-            number = found[(f"auroc_{first}", view)].minus(found[(f"auroc_{second}", view)])
-            found[(number.name, view)] = number
+            if first in chosen and second in chosen:
+                number = found[(f"auroc_{first}", view)].minus(found[(f"auroc_{second}", view)])
+                found[(number.name, view)] = number
     return found
 
 
 def rule_row(job: Job, numbers: Mapping[tuple[str, str], Number], selection: str) -> dict[str, Any]:
-    """One row of pilot2_outcome.csv: Δ on x0 and rev, the outcome, its decision, the reading."""
+    """One row of pilot2_outcome.csv: Δ on x0 and rev, the outcome and the reading.
+
+    The second pilot fixes a reading, not a decision: the pilot's decision stays Go
+    (pilot follow-up checks, opening paragraph), so no decision is written.
+    """
     delta_x0 = numbers[("cpg_minus_b0", "x0")].mean()
     delta_rev = numbers[("cpg_minus_b0", "rev")].mean()
     found = outcome(delta_x0, delta_rev, job.settings)
@@ -616,7 +690,6 @@ def rule_row(job: Job, numbers: Mapping[tuple[str, str], Number], selection: str
         "delta_rev_exact": f"{delta_rev.numerator}/{delta_rev.denominator}",
         "delta_rev_printed": printed(delta_rev, bounds),
         "outcome": found.name,
-        "decision": DECISIONS[found.name],
         "reading": pilot2_reading(found.name, GREEN_BEATS, RED)
         if selection == VALIDATED
         else "descriptive: no reading",
@@ -665,6 +738,7 @@ def fold_table(
     people: People,
     numbers: Mapping[tuple[str, str], Number],
     choices: Mapping[tuple[str, int, int], Mapping[str, Any]],
+    arms: tuple[str, ...] = PILOT2_TRAINED,
 ) -> pd.DataFrame:
     """pilot2_folds.csv: per round, fold and view, the participants and every number."""
     rows = []
@@ -680,7 +754,7 @@ def fold_table(
             for (name, own), number in numbers.items():
                 if own == view:
                     row[name] = float(number.folds[fold.key])
-            for arm in PILOT2_TRAINED:
+            for arm in arms:
                 row[f"chosen_epoch_{arm}"] = choices[(arm, *fold.key)]["chosen"]
             rows.append(row)
     return pd.DataFrame(rows)
@@ -693,6 +767,13 @@ def write_tables(job: Job, tables: Mapping[str, pd.DataFrame]) -> None:
     job.save()
 
 
+def print_limits(job: Job) -> None:
+    """The limits that the rules page has printed with the tables, and run.json's copy."""
+    for line in LIMITS:
+        print(line)
+    job.results["limits"] = list(LIMITS)
+
+
 def finish(job: Job) -> None:
     """Stage 7b: run.json (done)."""
     minutes = (time.monotonic() - job.started) / 60
@@ -701,45 +782,76 @@ def finish(job: Job) -> None:
     print(f"tables in {job.relative}; done in {minutes:.1f} min")
 
 
+def print_delta(
+    job: Job, numbers: Mapping[tuple[str, str], Number], row: Mapping[str, Any]
+) -> None:
+    """Δ with each round's value, both intervals and its standard error beside it."""
+    parts = []
+    for view in job.settings.views:
+        number = numbers[("cpg_minus_b0", view)]
+        found = summary_row(number, job.settings.levels)
+        parts.append(
+            f"on {view} {row[f'delta_{view}_printed']} (round 1 {found['round_1']:.4f}, round 2"
+            f" {found['round_2']:.4f}; 80% interval {found['low_80']:.4f} to"
+            f" {found['high_80']:.4f}, 95% {found['low_95']:.4f} to {found['high_95']:.4f};"
+            f" SE {found['se']:.4f})"
+        )
+    print(f"{row['selection']}: Δ {', '.join(parts)}: {row['outcome']}")
+
+
 def pilot2_job(state: Progress) -> None:
-    """The job: stages 1 to 7."""
+    """The job: stages 1 to 7, the checks first."""
     job = start(state)  # 1
     kept = pin_runs(job)  # 2
     people = read_people(job)  # 3
     counts = draw(job, people)
-    scores, choices = read_all_scores(job, people, kept)  # 4
-    numbers = numbers_at(job, people, scores, counts, "chosen")
-    record = checks(job, kept, numbers[("auroc_b0", "x0")])  # 5
-    if not record["f2"]["passes"] or not record["f3"]["passes"]:
-        write_tables(job, {CHECKS_TABLE: checks_table(record)})
-        failed = 2 if not record["f2"]["passes"] else 3
-        print(FAIL_LINE.format(failed))
-        job.results["rule"] = f"not read: F{failed} failed"
+    reading = read_zeroshot(job, people)  # 4: the zero-shot scores and B0's first
+    read_arm(job, people, kept, "b0", reading)
+    first = numbers_at(job, people, reading.scores, counts, "chosen", ("zeroshot", "b0"))
+    record = checks(job, kept, first[("auroc_b0", "x0")])  # 5
+    failed = [number for number, key in ((2, "f2"), (3, "f3")) if not record[key]["passes"]]
+    if failed:
+        # As the pilot analysis: the checks and the zero-shot and B0 numbers, no Δ, no rule.
+        summary = pd.DataFrame([summary_row(n, job.settings.levels) for n in first.values()])
+        write_tables(
+            job,
+            {
+                CHECKS_TABLE: checks_table(record),
+                FOLDS_TABLE: fold_table(job, people, first, reading.choices, ("b0",)),
+                SUMMARY_TABLE: summary,
+            },
+        )
+        for number in failed:
+            print(FAIL_LINE.format(number))
+        job.results["rule"] = f"not read: check {' and '.join(f'F{n}' for n in failed)} failed"
+        print_limits(job)
         finish(job)
         return
-    untrained = numbers_at(job, people, scores, counts, "untrained")  # 6
+    read_arm(job, people, kept, "cpg", reading)  # only once every check passes
+    numbers = numbers_at(job, people, reading.scores, counts, "chosen")  # 6
+    untrained = numbers_at(job, people, reading.scores, counts, "untrained")
     rows = [rule_row(job, numbers, VALIDATED), rule_row(job, untrained, UNTRAINED)]
-    for row in rows:
-        print(
-            f"{row['selection']}: Δ on x0 {row['delta_x0_printed']}, on rev"
-            f" {row['delta_rev_printed']}: {row['outcome']}"
-        )
+    print_delta(job, numbers, rows[0])
+    print_delta(job, untrained, rows[1])
     print(f"reading: {rows[0]['reading']}")
-    summary = pd.DataFrame(
-        [summary_row(number, job.settings.levels) for number in numbers.values()]
-    )
-    epochs = epochs_table(job, people, scores, counts, choices)
+    print_limits(job)
+    summary = pd.DataFrame([summary_row(n, job.settings.levels) for n in numbers.values()])
+    epochs = epochs_table(job, people, reading.scores, counts, reading.choices)
     job.results["outcome"] = rows
     job.results["choices"] = {
         arm: {
             "chosen": {
                 str(epoch): sum(
-                    1 for key, c in choices.items() if key[0] == arm and c["chosen"] == epoch
+                    1
+                    for key, c in reading.choices.items()
+                    if key[0] == arm and c["chosen"] == epoch
                 )
                 for epoch in job.settings.saved
             },
             "untrained_chosen": sum(
-                1 for key, c in choices.items() if key[0] == arm and c["untrained_candidate"] == 0
+                1
+                for key, c in reading.choices.items()
+                if key[0] == arm and c["untrained_candidate"] == job.settings.untrained
             ),
         }
         for arm in PILOT2_TRAINED
@@ -748,7 +860,7 @@ def pilot2_job(state: Progress) -> None:
         job,
         {
             CHECKS_TABLE: checks_table(record),
-            FOLDS_TABLE: fold_table(job, people, numbers, choices),
+            FOLDS_TABLE: fold_table(job, people, numbers, reading.choices),
             SUMMARY_TABLE: summary,
             OUTCOME_TABLE: pd.DataFrame(rows),
             EPOCHS_TABLE: epochs,

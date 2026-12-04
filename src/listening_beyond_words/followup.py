@@ -28,6 +28,7 @@ participant's ID, score or label.
 
 import hashlib
 import io
+import json
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
@@ -50,11 +51,12 @@ from listening_beyond_words.evaluation import (
     person_scores,
     pinned_record_data,
     record_object,
+    run_order,
     standard_error,
     weighted_aurocs,
 )
 from listening_beyond_words.partitions import N_FOLDS
-from listening_beyond_words.runinfo import StepError, item_seed
+from listening_beyond_words.runinfo import StepError, item_seed, release_number
 from listening_beyond_words.zeroshot import SCORE_COLUMNS, SCORES
 
 ROUNDS: Final = (1, 2)
@@ -79,6 +81,14 @@ _TOP_KEYS: Final = (
 )
 PILOT_ARMS: Final = ("zeroshot", "b0", "b1", "cpg")  # the pilot's arms, as evaluate.yaml reads them
 VIEWS: Final = ("x0", "rev")
+# The values that the rules page fixes (pilot follow-up checks, sections "CPG without its
+# reference" and "The second pilot"); only the number of resamples is left to the file, so
+# that the tests can draw fewer.
+LEVELS: Final = (0.8, 0.95)
+NOREF_SEED: Final = 113
+PILOT2_SEED: Final = 114
+VISIBLE: Final = Fraction(3, 100)
+NOREF_DIFFERENCES: Final = (("cpg", "cpg_noref"), ("cpg_noref", "b1"), ("cpg_noref", "b0"))
 
 # The reading of cpg_noref (pilot follow-up checks, section "CPG without its reference",
 # bullet "Reading"), word for word.
@@ -103,6 +113,18 @@ def _block(value: Any, keys: Sequence[str], where: str) -> Mapping[str, Any]:
     if missing or unknown:
         raise StepError(f"{where}: missing keys {missing}, unknown keys {unknown}")
     return value
+
+
+def _bootstrap(boot: Mapping[str, Any], file: str, seed: int) -> tuple[int, int, tuple[float, ...]]:
+    """The bootstrap block: at least 2 resamples, the page's seed and its two levels."""
+    resamples = boot["resamples"]
+    if isinstance(resamples, bool) or not isinstance(resamples, int) or resamples < 2:
+        raise StepError(f"{file}: bootstrap.resamples must be a whole number of at least 2")
+    if isinstance(boot["seed"], bool) or boot["seed"] != seed:
+        raise StepError(f"{file}: bootstrap.seed must be {seed}, the page's")
+    if boot["levels"] != list(LEVELS):
+        raise StepError(f"{file}: bootstrap.levels must be {list(LEVELS)}")
+    return resamples, seed, LEVELS
 
 
 def _decimal(value: Any, where: str) -> Fraction:
@@ -226,52 +248,30 @@ class NorefSettings:
             raise StepError(f"{NOREF_FILE}: pilot_arms must be {list(PILOT_ARMS)}")
         if top["views"] != list(VIEWS):
             raise StepError(f"{NOREF_FILE}: views must be {list(VIEWS)}")
-        known = {NOREF_ARM, *PILOT_ARMS}
         differences = top["differences"]
-        if (
-            not isinstance(differences, list)
-            or not differences
-            or any(
-                not isinstance(pair, list)
-                or len(pair) != 2
-                or not set(pair) <= known
-                or pair[0] == pair[1]
-                or NOREF_ARM not in pair
-                for pair in differences
-            )
-        ):
+        if differences != [list(pair) for pair in NOREF_DIFFERENCES]:
             raise StepError(
-                f"{NOREF_FILE}: differences must be pairs of two arms, one of them {NOREF_ARM}"
+                f"{NOREF_FILE}: differences must be"
+                f" {[list(pair) for pair in NOREF_DIFFERENCES]}: D = CPG − cpg_noref,"
+                " E = cpg_noref − B1, and cpg_noref − B0"
             )
         boot = _block(top["bootstrap"], ("resamples", "seed", "levels"), f"{NOREF_FILE}: bootstrap")
-        resamples, seed = boot["resamples"], boot["seed"]
-        for name, number in (("resamples", resamples), ("seed", seed)):
-            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-                raise StepError(
-                    f"{NOREF_FILE}: bootstrap.{name} must be a whole number of at least 1"
-                )
-        levels = boot["levels"]
-        if (
-            not isinstance(levels, list)
-            or not levels
-            or any(not isinstance(level, float) or not 0.0 < level < 1.0 for level in levels)
-        ):
-            raise StepError(f"{NOREF_FILE}: bootstrap.levels must be floats above 0 and below 1")
+        resamples, seed, levels = _bootstrap(boot, NOREF_FILE, NOREF_SEED)
         reading = _block(top["reading"], ("view", "visible_at_least"), f"{NOREF_FILE}: reading")
         if reading["view"] not in VIEWS:
             raise StepError(f"{NOREF_FILE}: reading.view must be one of {list(VIEWS)}")
         visible = _decimal(reading["visible_at_least"], f"{NOREF_FILE}: reading.visible_at_least")
-        if visible <= 0:
-            raise StepError(f"{NOREF_FILE}: reading.visible_at_least must lie above 0")
+        if visible != VISIBLE:
+            raise StepError(f"{NOREF_FILE}: reading.visible_at_least must be 0.03, the pilot's")
         runs = followup_pins(top["runs"], file=NOREF_FILE, study="pilot", arms=(NOREF_ARM,))
         return cls(
             arm=NOREF_ARM,
             pilot_arms=PILOT_ARMS,
             views=VIEWS,
-            differences=tuple((str(first), str(second)) for first, second in differences),
+            differences=NOREF_DIFFERENCES,
             resamples=resamples,
             seed=seed,
-            levels=tuple(levels),
+            levels=levels,
             reading_view=str(reading["view"]),
             visible=visible,
             runs=runs,
@@ -625,9 +625,7 @@ _PILOT2_TOP: Final = (
 )
 # The reading of the second pilot's outcome (section "The second pilot", bullet "Reading").
 PILOT2_SURVIVES: Final = "CPG's lead survives a validated stopping point"
-PILOT2_GONE: Final = (
-    "it does not survive at the pilot's threshold; most of the pilot's gain was B0's over-training"
-)
+PILOT2_GONE: Final = "it does not survive at the pilot's threshold"
 PILOT2_WORSE: Final = "CPG is worse than a B0 that stops in time"
 
 
@@ -681,44 +679,31 @@ class Pilot2Settings:
         if top["differences"] != wanted:
             raise StepError(f"{where}: differences must be {wanted}, Δ = CPG − B0 first")
         boot = _block(top["bootstrap"], ("resamples", "seed", "levels"), f"{where}: bootstrap")
-        for name in ("resamples", "seed"):
-            number = boot[name]
-            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-                raise StepError(f"{where}: bootstrap.{name} must be a whole number of at least 1")
-        levels = boot["levels"]
-        if (
-            not isinstance(levels, list)
-            or not levels
-            or any(not isinstance(level, float) or not 0.0 < level < 1.0 for level in levels)
-        ):
-            raise StepError(f"{where}: bootstrap.levels must be floats above 0 and below 1")
+        resamples, seed, levels = _bootstrap(boot, where, PILOT2_SEED)
         checks = _block(top["checks"], ("f3_min_auroc",), f"{where}: checks")
+        f3 = _decimal(checks["f3_min_auroc"], f"{where}: checks.f3_min_auroc")
+        if f3 != Fraction(3, 5):
+            raise StepError(f"{where}: checks.f3_min_auroc must be 0.6, the pilot's")
         rule = _block(top["rule"], ("green_at_least", "red_at_most"), f"{where}: rule")
         green = _decimal(rule["green_at_least"], f"{where}: rule.green_at_least")
         red = _decimal(rule["red_at_most"], f"{where}: rule.red_at_most")
-        if not red < 0 < green:
-            raise StepError(f"{where}: rule.red_at_most must lie below 0 and green_at_least above")
+        if (green, red) != (Fraction(3, 100), Fraction(-4, 100)):
+            raise StepError(f"{where}: the rule's bounds must be the pilot's, +0.03 and -0.04")
         epochs = _block(top["epochs"], ("saved", "untrained"), f"{where}: epochs")
         saved = epochs["saved"]
-        if (
-            not isinstance(saved, list)
-            or not saved
-            or any(isinstance(e, bool) or not isinstance(e, int) for e in saved)
-            or saved != sorted(set(saved))
-            or saved[0] < 1
-        ):
-            raise StepError(f"{where}: epochs.saved must be epochs from 1 in ascending order")
-        if epochs["untrained"] != 0:
+        if saved != [1, 2, 3] or any(isinstance(epoch, bool) for epoch in saved):
+            raise StepError(f"{where}: epochs.saved must be [1, 2, 3], the 3 epochs of every run")
+        if isinstance(epochs["untrained"], bool) or epochs["untrained"] != 0:
             raise StepError(f"{where}: epochs.untrained must be 0, the untrained model")
         runs = followup_pins(top["runs"], file=where, study=PILOT2, arms=PILOT2_TRAINED)
         return cls(
             arms=PILOT2_ARMS,
             views=VIEWS,
             differences=tuple((str(a), str(b)) for a, b in top["differences"]),
-            resamples=boot["resamples"],
-            seed=boot["seed"],
-            levels=tuple(levels),
-            f3_min_auroc=_decimal(checks["f3_min_auroc"], f"{where}: checks.f3_min_auroc"),
+            resamples=resamples,
+            seed=seed,
+            levels=levels,
+            f3_min_auroc=f3,
             green_at_least=green,
             red_at_most=red,
             saved=tuple(saved),
@@ -760,3 +745,104 @@ def pilot2_reading(outcome_name: str, green_beats: str, red: str) -> str:
     if outcome_name == red:
         return PILOT2_WORSE
     return f"{PILOT2_GONE} (the outcome: {outcome_name})"
+
+
+# Two runs of one fold-run --------------------------------------------------------------------
+
+
+def run_release(record: Mapping[str, Any]) -> int:
+    """The number of the release tag that a run came from: the newest tag at its checkout.
+
+    A run of the follow-up checks comes from the newest ``v0.1.x`` tag of its clone
+    (``evaluation.kept_run``), so this is that tag's number; 0 if the record names none.
+    """
+    git = record.get("git") or {}
+    released = {str(tag) for tag in git.get("release_tags") or []}
+    at_head = released & {str(tag) for tag in git.get("tags") or []}
+    return max((release_number(tag) for tag in at_head), default=0)
+
+
+def rival_order(record: Mapping[str, Any], run: str, rival: Mapping[str, Any], name: str) -> str:
+    """How another done run of a pinned run's fold-run, one that counts, stands to it.
+
+    The rules page lets a rerun from a newer release, after a code fault, replace the
+    first run (section "Order", point 4); between runs of one release the earlier one
+    counts, as in the pilot analysis (section "Runs and pins"). So a rival from an older
+    release is ``"replaced"``, one from a newer release ``"newer"`` (it should be pinned
+    instead), and one of the same release ``"earlier"`` or ``"later"`` by
+    ``evaluation.run_order``.
+    """
+    own, other = run_release(record), run_release(rival)
+    if other < own:
+        return "replaced"
+    if other > own:
+        return "newer"
+    return "earlier" if run_order(rival, name) < run_order(record, run) else "later"
+
+
+def other_runs(
+    root: Path,
+    run: Kept,
+    config: Mapping[str, Any],
+    first_runs_commit: str,
+    study: str = "pilot",
+) -> list[dict[str, str]]:
+    """The other runs of a pinned run's fold-run that count; refuse a pin that should not be.
+
+    Only the run.json of each other folder of the fold-run is read, never a score. A run
+    that does not count (``evaluation.kept_run``) is passed over. Of one that counts,
+    ``rival_order`` says whether the pinned run still counts: a run of the same release
+    that ended earlier, or a rerun from a newer release, refuses the pin.
+
+    Args:
+        root: The workspace root.
+        run: The pinned run.
+        config: The data config, as ``evaluation.kept_run`` reads it.
+        first_runs_commit: The pilot's first runs' commit; never used for the second pilot.
+        study: The study of the run, ``pilot`` or ``pilot2``: its folder of runs.
+
+    Returns:
+        Each other run that counts, with ``rival_order``'s word for it: ``later`` or
+        ``replaced``.
+
+    Raises:
+        StepError: If another run that counts should be pinned instead, or if it cannot be
+            ordered beside the pinned run, so that which of them counts cannot be told.
+    """
+    arm, number, fold = run.key
+    first = first_runs_commit if study == "pilot" else ""
+    found: list[dict[str, str]] = []
+    for folder in sorted((root / "runs" / study).glob(f"{study}-{arm}-r{number}-f{fold}-*")):
+        name = folder.relative_to(root).as_posix()
+        if name == run.run:
+            continue
+        try:
+            record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # no record, or one that cannot be read: the run does not count
+        if not isinstance(record, dict) or record.get("study", "pilot") != study:
+            continue
+        try:
+            kept_run(record, name, arm, number, fold, config, first)
+        except StepError:
+            continue  # the run does not count
+        try:
+            order = rival_order(run.record, run.run, record, name)
+        except StepError:
+            raise StepError(
+                f"{run.run} is pinned, but {name} of the same fold-run counts and the two cannot"
+                " be ordered, so which of them counts cannot be told"
+            ) from None
+        if order == "earlier":
+            raise StepError(
+                f"{run.run} is pinned, but {name} of the same fold-run counts and ended earlier:"
+                ' the earlier run counts (pilot analysis, section "Runs and pins")'
+            )
+        if order == "newer":
+            raise StepError(
+                f"{run.run} is pinned, but {name} of the same fold-run counts and comes from a"
+                " newer release: its numbers replace the first ones (pilot follow-up checks,"
+                ' section "Order", point 4)'
+            )
+        found.append({"run": name, "status": order})
+    return found

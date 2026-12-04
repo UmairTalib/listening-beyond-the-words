@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -28,7 +28,15 @@ from sklearn.metrics import roc_auc_score
 
 import evaluate_fakes as fakes
 from listening_beyond_words.evaluation import draw_counts, draws_sha256
-from listening_beyond_words.followup import noref_reading
+from listening_beyond_words.followup import (
+    DIFFERENCE,
+    NOREF_ADDS,
+    NOREF_COSTS,
+    NOREF_MARGIN,
+    NOREF_UNREAD,
+    NorefSettings,
+    noref_reading,
+)
 from listening_beyond_words.runinfo import item_seed
 from listening_beyond_words.zeroshot import SCORE_COLUMNS
 from wordcheck_fakes import assert_only_aggregates_leave
@@ -344,6 +352,25 @@ def test_every_interval_and_se_equals_an_independent_bootstrap_of_the_recorded_d
     assert float(row["low_80"]) == pytest.approx(np.percentile(resampled[ARM], 10), abs=1e-12)
 
 
+def test_every_number_is_printed_with_both_intervals_and_a_difference_with_its_se(
+    done: Ended,
+) -> None:
+    summary = done.table("noref_summary.csv")
+    for _, row in summary.iterrows():
+        (line,) = [
+            line
+            for line in done.out.splitlines()
+            if line.startswith(f"{row['number']} on {row['view']}: mean ")
+        ]
+        assert f"mean {float(row['mean']):.4f} (round 1 {float(row['round_1']):.4f}" in line
+        assert f"80% interval {float(row['low_80']):.4f} to {float(row['high_80']):.4f}" in line
+        assert f"95% {float(row['low_95']):.4f} to {float(row['high_95']):.4f}" in line
+        if "_minus_" in row["number"]:
+            assert line.endswith(f"; SE {float(row['se']):.4f}")
+        else:
+            assert "SE" not in line
+
+
 def test_the_reading_is_the_rules_pages_on_d_and_e_on_x0(done: Ended) -> None:
     summary = done.table("noref_summary.csv").set_index(["number", "view"])
     d = Fraction(summary.loc[("cpg_minus_cpg_noref", "x0"), "mean_exact"])
@@ -353,6 +380,12 @@ def test_the_reading_is_the_rules_pages_on_d_and_e_on_x0(done: Ended) -> None:
     assert reading.loc[0, "reading"] == statement
     assert done.info["results"]["reading"]["statement"] == statement
     assert f"reading: {statement}" in done.out
+    post_hoc = (
+        "post hoc: the check was chosen after the pilot's results, on the same participants;"
+        " the pilot's outcome and decision stand"
+    )
+    assert post_hoc in done.out.splitlines()
+    assert done.info["results"]["limits"] == [post_hoc]
     assert reading.loc[0, "cpg_minus_cpg_noref_exact"] == f"{d.numerator}/{d.denominator}"
     assert reading.loc[0, "gain_alive_judged"] == "no: reported only"
     assert (float(reading.loc[0, "f2_window_low"]), float(reading.loc[0, "f2_window_high"])) == (
@@ -361,6 +394,77 @@ def test_the_reading_is_the_rules_pages_on_d_and_e_on_x0(done: Ended) -> None:
     )
     # Every run's metrics give 4 of 8 bags active over epochs 2 and 3: a share of 0.5.
     assert float(reading.loc[0, "gain_alive_pooled"]) == 0.5
+
+
+def test_each_rounds_mean_is_the_mean_of_its_fold_runs(done: Ended) -> None:
+    folds = done.table("noref_folds.csv")
+    for _, row in done.table("noref_summary.csv").iterrows():
+        rows = folds[folds["view"] == row["view"]]
+        for number in (1, 2):
+            expected = rows.loc[rows["round"] == number, row["number"]].mean()
+            assert float(row[f"round_{number}"]) == pytest.approx(expected, abs=1e-12)
+
+
+@dataclass
+class Constant:
+    """A stand-in difference: one exact value in every fold-run."""
+
+    name: str
+    value: Fraction
+    kind: str = DIFFERENCE
+
+    def mean(self, rounds: Any = None) -> Fraction:
+        return self.value
+
+
+@pytest.mark.parametrize(
+    ("d", "e", "statement"),
+    [
+        (Fraction(3, 100), Fraction(0), NOREF_ADDS),
+        (Fraction(0), Fraction(3, 100), NOREF_MARGIN),
+        (Fraction(0), Fraction(299, 10_000), NOREF_UNREAD),
+        (Fraction(-3, 100), Fraction(1), NOREF_COSTS),
+        (Fraction(-299, 10_000), Fraction(3, 100), NOREF_MARGIN),
+    ],
+)
+def test_the_job_reads_the_exact_d_and_e_at_the_visible_size(
+    d: Fraction, e: Fraction, statement: str
+) -> None:
+    module = load_script("evaluate_noref")
+    settings = NorefSettings.from_config(yaml.safe_load(NOREF.read_text(encoding="utf-8")))
+    numbers = {
+        (name, view): Constant(name, value)
+        for view in ("x0", "rev")
+        for name, value in (
+            ("cpg_minus_cpg_noref", d),
+            ("cpg_noref_minus_b1", e),
+            ("cpg_noref_minus_b0", Fraction(1, 7)),
+        )
+    }
+    numbers[("cpg_minus_cpg_noref", "rev")] = Constant("cpg_minus_cpg_noref", Fraction(1))
+    alive = {"pooled": 0.5, "lowest": 0.5, "highest": 0.5, "runs": 10, "f2_window": [0.2, 0.8]}
+    table, record = module.reading_table(SimpleNamespace(settings=settings), numbers, alive)
+    assert record["statement"] == statement
+    assert table.loc[0, "reading"] == statement
+    assert table.loc[0, "cpg_minus_cpg_noref_exact"] == f"{d.numerator}/{d.denominator}"
+
+
+def test_the_pooled_gain_alive_share_sums_the_bags_of_the_10_runs(
+    workspace: NorefWorkspace,
+) -> None:
+    for (number, fold), (bags, active) in {(1, 1): (8, 2), (1, 2): (2, 2)}.items():
+        record = workspace.record(number, fold)
+        record["results"]["rules"]["alive"].update(bags=bags, active=active, share=active / bags)
+        workspace.write_record(number, fold, record)
+    others = workspace.record(2, 1)["results"]["rules"]["alive"]
+    ended = run_job(workspace)
+    assert ended.ended == "done", ended.out
+    reading = ended.table("noref_reading.csv")
+    bags, active = 8 + 2 + 8 * others["bags"], 2 + 2 + 8 * others["active"]
+    assert float(reading.loc[0, "gain_alive_pooled"]) == pytest.approx(active / bags, abs=1e-12)
+    assert active / bags != pytest.approx((0.25 + 1.0 + 8 * others["share"]) / 10)
+    assert float(reading.loc[0, "gain_alive_lowest"]) == 0.25
+    assert float(reading.loc[0, "gain_alive_highest"]) == 1.0
 
 
 # Refusals ---------------------------------------------------------------------------------------
@@ -394,30 +498,109 @@ def test_a_dirty_or_unreleased_run_of_cpg_noref_never_counts(workspace: NorefWor
     assert "was started with --allow-dirty" in failure(run_job(workspace))
 
 
+def rival_of(
+    workspace: NorefWorkspace, stamp: str, finished: str | None, release: str = "v0.1.0"
+) -> str:
+    """Another done run of round 1, fold 1, with the same scores, that ended then.
+
+    Its record says the release it came from: the newest tag of its clone, at its checkout.
+    """
+    root = workspace.base.root
+    source = root / noref_folder(1, 1)
+    other = root / noref_folder(1, 1, stamp)
+    other.mkdir(parents=True)
+    (other / "scores.parquet").write_bytes((source / "scores.parquet").read_bytes())
+    record = workspace.record(1, 1)
+    record["run_id"] = other.name
+    if finished is None:
+        del record["finished_utc"]
+    else:
+        record["finished_utc"] = finished
+    released = sorted({"v0.1.0", release}, key=lambda tag: int(tag.rsplit(".", 1)[1]))
+    record["git"] |= {"tags": [release], "release_tags": released, "describe": release}
+    (other / "run.json").write_text(json.dumps(record), "utf-8")
+    return noref_folder(1, 1, stamp)
+
+
 def test_an_earlier_run_of_a_fold_run_counts_and_a_later_one_is_reported(
     workspace: NorefWorkspace,
 ) -> None:
-    root = workspace.base.root
-    source = root / noref_folder(1, 1)
-
-    def rival(stamp: str, finished: str) -> str:
-        """Another done run of round 1, fold 1, with the same scores, that ended then."""
-        other = root / noref_folder(1, 1, stamp)
-        other.mkdir(parents=True)
-        (other / "scores.parquet").write_bytes((source / "scores.parquet").read_bytes())
-        record = workspace.record(1, 1)
-        record["run_id"] = other.name
-        record["finished_utc"] = finished
-        (other / "run.json").write_text(json.dumps(record), "utf-8")
-        return noref_folder(1, 1, stamp)
-
-    later = rival("20261205-05", "2026-12-05T05:00:00+00:00")
+    later = rival_of(workspace, "20261205-05", "2026-12-05T05:00:00+00:00")
     ended = run_job(workspace)
     assert ended.ended == "done", ended.out
-    assert ended.info["results"]["later_runs"] == {"r1f1": [later]}
-    earlier = rival("20261205-00", "2026-12-05T01:59:00+00:00")
+    assert ended.info["results"]["other_runs"] == {"r1f1": [{"run": later, "status": "later"}]}
+    assert "1 other runs of cpg_noref reported, not read" in ended.out
+    earlier = rival_of(workspace, "20261205-00", "2026-12-05T01:59:00+00:00")
     message = f"but {earlier} of the same fold-run counts and ended earlier"
     assert message in failure(run_job(workspace, job="997"))
+
+
+def test_a_rerun_from_a_newer_release_replaces_the_first_run(workspace: NorefWorkspace) -> None:
+    # Section "Order", point 4: a rerun after a code fault, from a newer release, counts
+    # instead of the first run, even though it ended later.
+    newer = rival_of(workspace, "20261206-05", "2026-12-06T05:00:00+00:00", release="v0.1.1")
+    message = f"but {newer} of the same fold-run counts and comes from a newer release"
+    assert message in failure(run_job(workspace))
+    # Pinned instead, it counts, and the first run is reported as replaced.
+    root = workspace.base.root
+    workspace.settings["runs"][ARM]["r1"]["f1"] = {
+        "run": newer,
+        "scores_sha256": fakes.sha256_of(root / newer / "scores.parquet"),
+        "record_sha256": fakes.sha256_of(root / newer / "run.json"),
+    }
+    workspace.write_settings()
+    ended = run_job(workspace, job="996")
+    assert ended.ended == "done", ended.out
+    first = noref_folder(1, 1)
+    assert ended.info["results"]["other_runs"] == {"r1f1": [{"run": first, "status": "replaced"}]}
+    assert ended.info["inputs"]["runs"]["cpg_noref_r1_f1"]["run"] == newer
+    assert (
+        ended.info["inputs"]["runs"]["cpg_noref_r1_f1"]["counts_by"]
+        == "the newest release tag of its clone, v0.1.1"
+    )
+
+
+def test_a_counting_run_that_cannot_be_ordered_refuses_the_pin(workspace: NorefWorkspace) -> None:
+    other = rival_of(workspace, "20261205-07", None)
+    message = f"but {other} of the same fold-run counts and the two cannot be ordered"
+    assert message in failure(run_job(workspace))
+
+
+def test_a_run_that_does_not_count_is_passed_over(workspace: NorefWorkspace) -> None:
+    other = rival_of(workspace, "20261205-00", "2026-12-05T01:59:00+00:00")
+    path = workspace.base.root / other / "run.json"
+    record = json.loads(path.read_text("utf-8"))
+    record["status"] = "failed"
+    path.write_text(json.dumps(record), "utf-8")
+    ended = run_job(workspace)
+    assert ended.ended == "done", ended.out
+    assert ended.info["results"]["other_runs"] == {}
+
+
+def test_a_run_whose_record_lists_other_scores_than_its_pin_is_refused(
+    workspace: NorefWorkspace,
+) -> None:
+    record = workspace.record(2, 4)
+    record["outputs"]["scores.parquet"] = "0" * 64
+    workspace.write_record(2, 4, record)
+    assert "its run.json lists another scores.parquet than its pin" in failure(run_job(workspace))
+
+
+def test_the_job_refuses_a_label_that_disagrees_with_its_phq8_total(
+    workspace: NorefWorkspace,
+) -> None:
+    def flip_a_label(module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        load = module.load_pinned_labels
+
+        def flipped(*args: Any, **kwargs: Any) -> pd.DataFrame:
+            table = load(*args, **kwargs).copy()
+            table.loc[table.index[table["label"] == 1][0], "label"] = 0
+            return table
+
+        monkeypatch.setattr(module, "load_pinned_labels", flipped)
+
+    line = failure(run_job(workspace, prepare=flip_a_label))
+    assert "1 labels disagree with their PHQ-8 totals" in line
 
 
 @pytest.mark.parametrize(
@@ -451,8 +634,9 @@ def test_only_aggregates_leave_the_job(done: Ended) -> None:
     assert_only_aggregates_leave(done.folder / "run.json", done.streams)
     texts = [done.streams, (done.folder / "run.json").read_text("utf-8")]
     texts += [(done.folder / name).read_text("utf-8") for name in done.info["outputs"]]
-    planted = f"{fakes.PLANTED_Z}"
-    assert all(planted not in text for text in texts)
+    # A participant's score, whole or rounded, never leaves: the planted one is the highest.
+    planted = [f"{fakes.PLANTED_Z}", *(f"{fakes.PLANTED_Z:.{d}f}" for d in (2, 3, 4, 5))]
+    assert [value for value in planted if any(value in text for text in texts)] == []
 
 
 def test_the_job_file_asks_for_two_cpus_of_the_short_partition_for_30_minutes() -> None:

@@ -21,8 +21,9 @@ Stages, in one process:
   2. The pins, before any score is read: each run's run.json and scores.parquet by their
      SHA-256, the record a JSON object that lists that scores.parquet, and the rules of
      evaluation.kept_run (followup.pinned_run). Each pinned run of cpg_noref must be the
-     earliest done run of its fold-run that counts (evaluation.run_order); a later one is
-     reported.
+     run of its fold-run that counts: of the runs of one release the earliest
+     (evaluation.run_order), and a rerun from a newer release, after a code fault, replaces
+     the first (followup.rival_order, followup.other_runs); the others are reported.
   3. The pinned labels, every label checked to be a PHQ-8 total of 10 or more
      (evaluation.checked_labels), and the partitions; then the draws
      (evaluation.draw_counts, from runinfo.item_seed(113, "noref", "bootstrap")), which need
@@ -57,7 +58,6 @@ number per participant or segment. A refusal names a rule, a run and counts.
 
 import contextlib
 import hashlib
-import json
 import os
 import socket
 import sys
@@ -77,10 +77,8 @@ from listening_beyond_words.evaluation import (
     checked_labels,
     draw_counts,
     draws_sha256,
-    kept_run,
     person_scores,
     printed,
-    run_order,
 )
 from listening_beyond_words.followup import (
     NOREF_ARM,
@@ -92,6 +90,7 @@ from listening_beyond_words.followup import (
     Number,
     auroc_number,
     noref_reading,
+    other_runs,
     pinned_run,
     read_scores,
     summary_row,
@@ -125,8 +124,11 @@ ALL_PILOT_RUNS = "all 30 runs"
 FOLDS_TABLE = "noref_folds.csv"
 SUMMARY_TABLE = "noref_summary.csv"
 READING_TABLE = "noref_reading.csv"
-RUNS_FOLDER = "runs/pilot"
 NAMES = {"zeroshot": "zero-shot", "b0": "B0", "b1": "B1", "cpg": "CPG", NOREF_ARM: NOREF_ARM}
+POST_HOC = (
+    "post hoc: the check was chosen after the pilot's results, on the same participants; the"
+    " pilot's outcome and decision stand"
+)
 
 
 @dataclass
@@ -229,39 +231,6 @@ def start(state: Progress) -> Job:
 # Stage 2: the pins -------------------------------------------------------------------------------
 
 
-def earlier_rivals(job: Job, run: Kept) -> list[str]:
-    """The other done runs of a cpg_noref fold-run that count; refuse one that ended earlier.
-
-    As the pilot analysis: if two done runs share a fold-run, the earlier one counts and
-    the other is reported. Only the other folders' run.json files are read, never a score.
-    """
-    arm, number, fold = run.key
-    own = run_order(run.record, run.run)
-    later: list[str] = []
-    pattern = f"pilot-{arm}-r{number}-f{fold}-*"
-    for folder in sorted((job.workspace.root / RUNS_FOLDER).glob(pattern)):
-        name = folder.relative_to(job.workspace.root).as_posix()
-        if name == run.run:
-            continue
-        try:
-            record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue  # no record, or one that cannot be read: the run does not count
-        if not isinstance(record, dict) or record.get("study", "pilot") != "pilot":
-            continue
-        try:
-            kept_run(record, name, arm, number, fold, job.config, job.pilot.first_runs_commit)
-        except StepError:
-            continue
-        if run_order(record, name) < own:
-            raise StepError(
-                f"{run.run} is pinned, but {name} of the same fold-run counts and ended"
-                ' earlier: the earlier run counts (pilot analysis, section "Runs and pins")'
-            )
-        later.append(name)
-    return later
-
-
 def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
     """Stage 2: every pin of evaluate.yaml and noref.yaml, its files and its record."""
     kept: dict[tuple[str, int, int], Kept] = {}
@@ -272,12 +241,12 @@ def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
         kept[key] = pinned_run(
             root, key, job.pilot.runs[key], job.config, job.pilot.first_runs_commit
         )
-    later: dict[str, list[str]] = {}
+    later: dict[str, list[dict[str, str]]] = {}
     for key in sorted(job.settings.runs):
         kept[key] = pinned_run(
             root, key, job.settings.runs[key], job.config, job.pilot.first_runs_commit
         )
-        found = earlier_rivals(job, kept[key])
+        found = other_runs(root, kept[key], job.config, job.pilot.first_runs_commit)
         if found:
             later[f"r{key[1]}f{key[2]}"] = found
     job.info["inputs"]["runs"] = {
@@ -290,11 +259,11 @@ def pin_runs(job: Job) -> dict[tuple[str, int, int], Kept]:
         }
         for (arm, number, fold), run in kept.items()
     }
-    job.results["later_runs"] = later
+    job.results["other_runs"] = later
     job.save()
     print(
         f"pins: the pilot's 30 runs and the 10 of {NOREF_ARM} match their files and count;"
-        f" {sum(map(len, later.values()))} later runs of {NOREF_ARM} reported, not read"
+        f" {sum(map(len, later.values()))} other runs of {NOREF_ARM} reported, not read"
     )
     return kept
 
@@ -515,12 +484,15 @@ def reading_table(
 
 
 def print_numbers(job: Job, numbers: Mapping[tuple[str, str], Number]) -> None:
-    """One line per number and view: the mean, each round's and the 95% interval."""
+    """One line per number and view, as the pilot analysis prints them: the mean, each
+    round's, both intervals and, for a difference, its standard error."""
     for (name, view), number in numbers.items():
         row = summary_row(number, job.settings.levels)
+        se = f"; SE {row['se']:.4f}" if number.kind == "difference" else ""
         print(
-            f"{name} on {view}: mean {row['mean']:.4f} (rounds {row['round_1']:.4f},"
-            f" {row['round_2']:.4f}); 95% interval {row['low_95']:.4f} to {row['high_95']:.4f}"
+            f"{name} on {view}: mean {row['mean']:.4f} (round 1 {row['round_1']:.4f}, round 2"
+            f" {row['round_2']:.4f}); 80% interval {row['low_80']:.4f} to {row['high_80']:.4f},"
+            f" 95% {row['low_95']:.4f} to {row['high_95']:.4f}{se}"
         )
 
 
@@ -548,6 +520,8 @@ def noref_job(state: Progress) -> None:
     for name, value in record["differences"].items():
         print(f"{name} on {record['view']}: {value['printed']}")
     print(f"reading: {record['statement']}")
+    print(POST_HOC)
+    job.results["limits"] = [POST_HOC]
     print(
         f"gain-alive share of the {alive['runs']} runs of {NOREF_ARM}: pooled"
         f" {alive['pooled']:.4f}, lowest {alive['lowest']:.4f}, highest {alive['highest']:.4f};"
