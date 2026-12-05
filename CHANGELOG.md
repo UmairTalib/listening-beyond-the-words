@@ -6,9 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-05
+
 ### Added
 
+- 2026-12-05: the voice model's result (job 12703323 at v0.1.3): its table `reports/pilot/voice_model.csv`, with the SHA-256 that the job recorded, and the dated result in `docs/pilot_followup.md`, section "The voice model": all 119 measures reach a mean AUROC of 0.6872 and the 109 that the clips hold 0.6958, both "as reported".
 - The analyses of the follow-up checks, as fixed in `docs/pilot_followup.md`, and their library `followup.py`. `evaluate_noref.py` (CPU job `scripts/slurm/evaluate_noref.sbatch`) reads `cpg_noref`'s 10 runs beside the pilot's 30 kept runs: every arm's fold AUROCs on `x0` and `rev`, exact, D = CPG − `cpg_noref`, E = `cpg_noref` − B1 and `cpg_noref` − B0, paired, with 80% and 95% intervals and standard errors from 10,000 draws (seed 113), the reading on `x0` compared exactly, and the gain-alive share of the 10 runs with check F2's window, not judged. `evaluate_pilot2.py` (CPU job `scripts/slurm/evaluate_pilot2.sbatch`) reads the second pilot's 20 runs: it recomputes each saved epoch's held-out AUROC and each chosen epoch against the run's record, reads checks F1 to F3 first (a failed F2 or F3 is reported and the rule is not read), then Δ = CPG − B0 at the stopping point with the pilot's rule and the page's reading, each trained arm minus the zero-shot arm, and, reported only, every saved epoch's numbers, how often each epoch was chosen and the rule with the untrained model as a fourth candidate (draws from seed 114). Both have the analysis job's guards and settings that must hold the rules page's values, check every pin before any score is read (the second pilot's epoch files too), take a rerun from a newer release after a code fault in place of the first run (and wait while such a rerun does not count yet) and otherwise the earlier run of a fold-run, print each difference with its per-round values, both intervals and its standard error, print the page's limits with the tables, and write their tables through the table writer that refuses identifiers. A failed F2 or F3 in the second pilot leaves the checks and the zero-shot and B0 numbers, and no score of CPG is read. `scripts/list_followup_runs.py noref|pilot2` prints each check's `runs:` block of pins on a login node, and pins no fold-run whose run that counts cannot be told. Their tests run on synthetic workspaces and check the numbers against the pilot analysis job and against independent computations with scikit-learn.
+
+### Changed
+
+- `evaluation.kept_run` takes the first runs' path only for a first-runs commit that is given, so a run of the follow-up checks never counts without a release tag, whatever its record says; the pilot's runs are read as before.
 
 ## [0.1.3] - 2026-12-04
 
