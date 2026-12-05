@@ -1,0 +1,63 @@
+# Settings and bars of the word-free test, an exploratory test outside the pilot (asked for on
+# 2026-12-05): do clip versions that hide the words but keep the voice exist, and if one does, do
+# B1 and CPG trained with it use the voice? The rules are in docs/wordfree_test.md. Every value
+# here was fixed on 2026-12-05, before any clip of this test was built and before any of its
+# numbers existed; none changes after a number exists. The pilot's own configs stay unchanged:
+# the jobs read configs/pilot/data.yaml, models.yaml, voice_model.yaml, evaluate.yaml and the arm
+# files b1.yaml and cpg.yaml as they are.
+
+branch: exp/word-free-clips # the jobs run from a clean checkout of this branch; it has no release tag
+source_view: x0 # every version is made from the pinned x0 clips (data.yaml, view_runs.x0), part by part
+
+versions: # in this order, which is also the tie-break of the choice
+  shuf: # random splicing with short pieces: the speech cut into pieces shorter than most syllables, in a random order
+    method: shuffle
+    piece_ms: [80, 160] # each piece's length is drawn uniformly, in whole samples, from this range
+    crossfade_ms: 10 # equal-power crossfade at each join of two pieces, so that no join clicks
+    seed: 121 # each segment's own stream: numpy.random.default_rng(runinfo.item_seed(121, segment))
+  shufl: # random splicing with longer pieces: about a syllable each
+    method: shuffle
+    piece_ms: [160, 320]
+    crossfade_ms: 10
+    seed: 122
+  flat: # formants flattened: the voice source (pitch, its jitter and breath) and the spectral tilt kept, in time order
+    method: flatten
+    frame: 512 # samples (32 ms), periodic Hann window
+    hop: 128 # samples (8 ms)
+    lpc_order: 20 # the envelope divided out of each frame: the formants that carry the speech sounds
+    tilt_order: 1 # the envelope put back: the spectral tilt only
+    lag_window_hz: 60.0 # Gaussian lag window on each frame's autocorrelation
+    noise_floor: 1.0e-4 # white-noise correction: r[0] times (1 + noise_floor)
+
+level: # as x2 (pilot protocol, bullet "Levels")
+  rms: x0 # each clip is set to the RMS of its x0 clip, gaps included ...
+  peak_limit: 0.99 # ... and then scaled down as a whole if its peak is above this (data.yaml, views.peak_limit)
+
+listening: # WAV copies of a few clips of every version and of x0, for the researcher's ears; no rule reads them
+  segments: 4
+  seed: 124 # numpy.random.default_rng(runinfo.item_seed(124, "listening"))
+
+words: # step 2: check F4's rule (data.yaml, word_check.rules), read by scripts/check_views.py --views
+  min_wer: 0.80 # each ASR system's WER at least this ...
+  max_leakage_auroc: 0.60 # ... and each ASR system's leakage AUROC at most this
+
+voice: # step 2: the voice model (scripts/fit_voice_model.py with configs/pilot/voice_model.yaml) on the version's clips
+  rows: [affect_6, in_clips_109] # the mean AUROC over the 10 fold-runs of either row ...
+  min_auroc: 0.65 # ... at least this: the bar used for x2 on 2026-12-05
+
+choice: highest_voice # of the versions that pass both, the one with the highest of its two rows' means; a tie goes to the earlier version
+
+step3: # only if a version passes step 2
+  arms: [b1, cpg] # retrained with the chosen version in x2's place: configs/pilot/b1.yaml and cpg.yaml, unchanged
+  rounds: [1, 2] # the launcher's --round1-only keeps round 1 only
+  scored_pilot_arms: [b0, b1, cpg] # their kept runs (configs/pilot/evaluate.yaml) score their test folds on the chosen version
+  check_segments: 8 # x0 segments that each scored pilot run scores again, compared with its own scores.parquet
+  check_tolerance: 1.0e-3 # larger than any rounding, far below any change of weights or code
+  bootstrap: # participants drawn with replacement within each class, the fitted runs fixed (pilot analysis, "Intervals")
+    seed: 123 # numpy.random.default_rng(runinfo.item_seed(123, "wordfree", "bootstrap"))
+    resamples: 10000
+    levels: [0.8, 0.95]
+  bars: # read on point estimates over the fold-runs that ran, compared unrounded
+    visible: 0.03 # a difference of at least +0.03 counts (the pilot's bar)
+    worse: 0.04 # CPG-w minus B0 on x0 at most -0.04: worse on normal audio (the pilot's Red)
+    uses_voice: 0.60 # an arm's AUROC on the chosen version at least 0.60: the arm uses the voice (check F3's bound)
