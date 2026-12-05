@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-05
+
 ### Added
 
 - 2026-12-05, exploratory and not fixed in advance (asked for after the voice model on the `rev` clips, job 12704520, found most of the voice signal gone there: the 6 affect measures 0.5771 against 0.7278 on `x0`): `scripts/explore_voice_model_x2.py` (CPU job `scripts/slurm/explore_voice_model_x2.sbatch`) runs the voice model's job unchanged on the muffled `x2` clips, which leak almost no words, to see whether they keep the voice signal. The bar was fixed before the run: the 6 affect measures or the 109 measures that the clips hold reach at least 0.65. It writes `derived/voice_model_x2/run-<job id>/` with no band and no reading.
