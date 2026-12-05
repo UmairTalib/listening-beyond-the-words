@@ -1,0 +1,2 @@
+view,visible_at_least,cpg_minus_cpg_noref,cpg_minus_cpg_noref_exact,cpg_noref_minus_b1,cpg_noref_minus_b1_exact,cpg_noref_minus_b0,cpg_noref_minus_b0_exact,reading,gain_alive_pooled,gain_alive_lowest,gain_alive_highest,f2_window_low,f2_window_high,gain_alive_judged
+x0,0.03,-0.007213157213157213,-557/77220,0.06446840196840196,19913/308880,0.05468142968142968,563/10296,"a margin on the real clip alone gives the gain, so the pilot's gain does not come from that comparison",0.3624557260920897,0.32122093023255816,0.438953488372093,0.2,0.8,no: reported only

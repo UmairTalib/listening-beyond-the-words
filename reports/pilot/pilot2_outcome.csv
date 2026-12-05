@@ -1,0 +1,3 @@
+selection,delta_x0,delta_x0_exact,delta_x0_printed,delta_rev,delta_rev_exact,delta_rev_printed,outcome,reading
+the validated stopping point,0.06366550116550117,437/6864,0.0637,-0.013403263403263404,-23/1716,-0.0134,Green: beats B0,CPG's lead survives a validated stopping point
+the untrained model as a fourth candidate (also reported),0.040245402745402746,12431/308880,0.0402,0.009361240611240612,5783/617760,0.0094,Green: beats B0,descriptive: no reading

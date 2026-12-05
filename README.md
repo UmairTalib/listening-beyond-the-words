@@ -8,7 +8,7 @@ Author: Umair Talib · Supervisor: Ugonna Oleh
 
 [![CI](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/UmairTalib/listening-beyond-the-words/actions/workflows/ci.yml)
 
-> **Status (December 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The three diagnostics fixed in advance in [docs/pilot_diagnostics.md](docs/pilot_diagnostics.md) have run: a summary of the gain term, a probe of the frozen audio encoder, and the main study's power simulated with the pilot's numbers. Their results are on that page and in [`reports/pilot/`](reports/pilot/). Three follow-up checks come next, with their rules fixed in advance in [docs/pilot_followup.md](docs/pilot_followup.md) on 2026-12-04: a model on 119 voice measures, CPG without the re-voiced clip in its gain, and a second pilot in which every arm stops training where held-out participants say so. They were chosen after the pilot's results and change neither its outcome nor its decision. The pilot report and the main study follow.
+> **Status (December 2026):** pilot study analysed. All 30 training runs finished and all five feasibility checks pass, and the analysis fixed in advance gives the outcome "Green: beats B0" (decision: go). The three diagnostics fixed in advance in [docs/pilot_diagnostics.md](docs/pilot_diagnostics.md) have run: a summary of the gain term, a probe of the frozen audio encoder, and the main study's power simulated with the pilot's numbers. Their results are on that page and in [`reports/pilot/`](reports/pilot/). Three follow-up checks, with their rules fixed in advance in [docs/pilot_followup.md](docs/pilot_followup.md) on 2026-12-04, ran on 4 and 5 December: a model on 119 voice measures, CPG without the re-voiced clip in its gain, and a second pilot in which every arm stops training where held-out participants say so. They were chosen after the pilot's results and change neither its outcome nor its decision; their results are below. The pilot report and the main study follow.
 
 ---
 
@@ -63,6 +63,13 @@ where $\hat z$ are standardised per-bag scores (running statistics with stop-gra
 | CPG: B1 with the counterfactual paralinguistic gain | 0.705 | 0.550 |
 
 Each value is the mean of 10 per-fold AUROCs. CPG − B0 is +0.047 on the original audio and +0.009 with the words removed. The rule reads the point estimate on the original audio: at least +0.03 gives **Green: beats B0**. The 95% intervals (+0.018 to +0.079 and −0.032 to +0.049) cover the sampling of participants, not training noise, and are a check, not a test. The gain over B0 does not come mainly from the extra views: B1 − B0 is −0.010 on the original audio, while CPG − B1 is +0.057. On the original audio CPG (0.705) stays within 0.01 of zero-shot Voxtral (0.714), while B0 and B1 lie 0.056 and 0.066 below it (point estimates; no interval is computed for differences from the zero-shot arm); with the words removed every arm is close to chance. The pilot decides whether to go ahead; the main study, on new partitions, tests the claim.
+
+**Follow-up checks** (post hoc, on the same 189 participants and folds; rules fixed in advance in [docs/pilot_followup.md](docs/pilot_followup.md); tables in [`reports/pilot/`](reports/pilot/)):
+
+- **Voice model.** A fixed logistic regression on 119 voice measures reaches a mean AUROC of 0.687 on the original audio, and 0.696 on the 109 measures that the clips hold (gender alone: 0.560). The voice carries the label in these clips.
+- **CPG without the re-voiced clip in its gain.** 0.712 on the original audio, against CPG's 0.705 (difference −0.007, 95% interval −0.033 to +0.019), and +0.065 over B1. The pilot's gain over B0 and B1 comes from a margin on the real clip alone, not from the comparison with the re-voiced clip.
+- **Second pilot, each run stopping where held-out participants say.** CPG 0.734, B0 0.671: CPG − B0 is +0.064 (95% interval +0.025 to +0.105), so CPG's lead survives a validated stopping point; it is positive at every epoch.
+- With the words removed, every arm of both checks stays close to chance (0.52 to 0.55).
 
 ## Repository layout
 

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-05: the results of `cpg_noref` and of the second pilot (analysis jobs 12704518 and 12704519 at v0.1.5): eight tables in `reports/pilot/` (`noref_folds.csv`, `noref_summary.csv`, `noref_reading.csv`, `pilot2_checks.csv`, `pilot2_folds.csv`, `pilot2_summary.csv`, `pilot2_outcome.csv`, `pilot2_epochs.csv`), each with the SHA-256 that its job recorded, the dated results in `docs/pilot_followup.md`, and the README's results. `cpg_noref`: "a margin on the real clip alone gives the gain, so the pilot's gain does not come from that comparison". The second pilot: "Green: beats B0", so "CPG's lead survives a validated stopping point".
+
 ## [0.1.5] - 2026-12-05
 
 ### Added

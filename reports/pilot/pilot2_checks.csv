@@ -1,0 +1,16 @@
+check,what,value,passes
+f1,all 20 runs,not applicable,True
+f2,pilot2-cpg-r1-f1-20261205-015319,0.722972972972973,True
+f2,pilot2-cpg-r1-f2-20261205-015840,0.7280405405405406,True
+f2,pilot2-cpg-r1-f3-20261205-022405,0.6267857142857143,True
+f2,pilot2-cpg-r1-f4-20261205-030821,0.6830985915492958,True
+f2,pilot2-cpg-r1-f5-20261205-031423,0.6875,True
+f2,pilot2-cpg-r2-f1-20261205-050553,0.6386986301369864,True
+f2,pilot2-cpg-r2-f2-20261205-050936,0.6301369863013698,True
+f2,pilot2-cpg-r2-f3-20261205-051126,0.7083333333333334,True
+f2,pilot2-cpg-r2-f4-20261205-051349,0.6714285714285714,True
+f2,pilot2-cpg-r2-f5-20261205-051553,0.6655405405405406,True
+f2,pooled,0.6763888888888889,True
+f3,B0's mean AUROC on x0,0.6704513079513079,True
+f4,stands as the first pilot read it,not applicable,stands as the first pilot read it
+f5,stands as the first pilot read it,not applicable,stands as the first pilot read it
