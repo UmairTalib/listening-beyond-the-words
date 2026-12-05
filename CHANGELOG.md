@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- 2026-12-05, exploratory and not fixed in advance (asked for after the voice model on the `rev` clips, job 12704520, found most of the voice signal gone there: the 6 affect measures 0.5771 against 0.7278 on `x0`): `scripts/explore_voice_model_x2.py` (CPU job `scripts/slurm/explore_voice_model_x2.sbatch`) runs the voice model's job unchanged on the muffled `x2` clips, which leak almost no words, to see whether they keep the voice signal. The bar was fixed before the run: the 6 affect measures or the 109 measures that the clips hold reach at least 0.65. It writes `derived/voice_model_x2/run-<job id>/` with no band and no reading.
 - 2026-12-05: the results of `cpg_noref` and of the second pilot (analysis jobs 12704518 and 12704519 at v0.1.5): eight tables in `reports/pilot/` (`noref_folds.csv`, `noref_summary.csv`, `noref_reading.csv`, `pilot2_checks.csv`, `pilot2_folds.csv`, `pilot2_summary.csv`, `pilot2_outcome.csv`, `pilot2_epochs.csv`), each with the SHA-256 that its job recorded, the dated results in `docs/pilot_followup.md`, and the README's results. `cpg_noref`: "a margin on the real clip alone gives the gain, so the pilot's gain does not come from that comparison". The second pilot: "Green: beats B0", so "CPG's lead survives a validated stopping point".
 
 ## [0.1.5] - 2026-12-05
