@@ -14,4 +14,47 @@ bootstrap: # bullet "Analysis": the pilot analysis's rule (section "Intervals");
 reading: # bullet "Reading": on the point estimates of D and E, compared exactly
   view: x0 # both differences are read on x0; on rev they are reported only
   visible_at_least: 0.03 # a difference counts as visible from here, the pilot's own threshold (evaluate.yaml, rule.green_at_least)
-runs: {} # the 10 runs of cpg_noref, pinned once they have ended, each by its folder and the SHA-256 of its scores.parquet and of its run.json, as evaluate.yaml pins the pilot's (pilot analysis, section "Runs and pins")
+runs: # pinned on 2026-12-05 from scripts/list_followup_runs.py noref on OMNI, once the runs had ended: the 10 runs of cpg_noref, each by its folder and the SHA-256 of its scores.parquet and of its run.json, as evaluate.yaml pins the pilot's (pilot analysis, section "Runs and pins")
+  cpg_noref:
+    r1:
+      f1:
+        run: runs/pilot/pilot-cpg_noref-r1-f1-20261204-213303
+        scores_sha256: 9a226d9ac09537463871779c8c0f81229542ed68e0a4dbedd964711d28c6f1ba
+        record_sha256: 2866a7cf433e6e4ad6e3838b090fb3befee788b4d2f088d3d55d5f6ab068e36c
+      f2:
+        run: runs/pilot/pilot-cpg_noref-r1-f2-20261204-214310
+        scores_sha256: 6b3ed5a273a16b2cc7d8e159a8cfc4761240139a10964b33e0aba642b73ff8f1
+        record_sha256: 90558e5b024a7a94a789e07017b0101cdc406973c55f3a365ee8f53a50bad854
+      f3:
+        run: runs/pilot/pilot-cpg_noref-r1-f3-20261204-214655
+        scores_sha256: eb1f3bb0192bd00a7f85e36cf6a83d4f32780a7fff3ca63417f7fbb43f241621
+        record_sha256: d81a980f0e09a0e3578fdc3a2868b8288c83dfbc816ae47c23fed99d0e74693d
+      f4:
+        run: runs/pilot/pilot-cpg_noref-r1-f4-20261204-222935
+        scores_sha256: 2ab31e2759334e0d6bb4385e8efab350454ea9f51ce92beeabecfc6481ffac32
+        record_sha256: 51169d6c3ed709d139edba835e377664cbc0d4a0307bea8eedf70f582ab61544
+      f5:
+        run: runs/pilot/pilot-cpg_noref-r1-f5-20261204-224324
+        scores_sha256: d309c0f9609f10826d6930c015e07e5a6cfc5b2376f23607077a4fd5b6d5a8b9
+        record_sha256: c955c25c0b0097831382f13b3659a4e12b2897801743463c110c703301f05636
+    r2:
+      f1:
+        run: runs/pilot/pilot-cpg_noref-r2-f1-20261204-224408
+        scores_sha256: 5b76010634b837478ee5ea89e48818762c3c4c69a3ad34de34ac6b48bc14de26
+        record_sha256: bbd644c9d391c897dc5561cf55c7eaf0188bf9c95be9d815a77e8fb997e8cd2d
+      f2:
+        run: runs/pilot/pilot-cpg_noref-r2-f2-20261204-225137
+        scores_sha256: 953350f363265b7f0786d0333aa90b200201a3538870b4a4e1fa739102cc1adf
+        record_sha256: 763213d5ad2f912b02394936ba6b62e40f3ae2c3619a907b0bd4c6c52666c779
+      f3:
+        run: runs/pilot/pilot-cpg_noref-r2-f3-20261204-225331
+        scores_sha256: 02349da0b3ea7753e5d9c2bb98cbc654fd4da4efc6eeeee0d5c7fee0574a5cb9
+        record_sha256: c81ee3846fd8cc086bc547e1cd1c163051671e7a4f29398ea27c42945845f524
+      f4:
+        run: runs/pilot/pilot-cpg_noref-r2-f4-20261204-225331
+        scores_sha256: de92d229e9d196b7e509d825b4b0b1711f63e32b96660d28231d268eefdb7b26
+        record_sha256: 11ac4462d1360e801438e851b58daba53ba9400a24ec0a6fb7385eae89ef9e56
+      f5:
+        run: runs/pilot/pilot-cpg_noref-r2-f5-20261204-232422
+        scores_sha256: f2b5d5f099ff3b90601fab7090eb193010c310b7d0fa56a08ea06aa4c2419b76
+        record_sha256: 2429e9f9241355b57ade085d43e53169ad93ad251de4743e97fa375899b647fd

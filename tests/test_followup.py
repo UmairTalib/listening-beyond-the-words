@@ -79,7 +79,9 @@ def test_the_committed_settings_read_as_the_rules_page_fixes_them() -> None:
     assert settings.differences == (("cpg", "cpg_noref"), ("cpg_noref", "b1"), ("cpg_noref", "b0"))
     assert (settings.resamples, settings.seed, settings.levels) == (10_000, 113, (0.8, 0.95))
     assert (settings.reading_view, settings.visible) == ("x0", Fraction(3, 100))
-    assert dict(settings.runs) == {}  # pinned once the runs have ended
+    assert sorted(settings.runs) == [
+        ("cpg_noref", number, fold) for number in (1, 2) for fold in range(1, 6)
+    ]  # pinned on 2026-12-05, once the runs had ended
     first = settings.rng().integers(0, 2**32, 4)
     expected = np.random.default_rng(item_seed(113, "noref", "bootstrap")).integers(0, 2**32, 4)
     assert first.tolist() == expected.tolist()
@@ -223,7 +225,9 @@ def test_the_second_pilots_committed_settings_read_as_the_rules_page_fixes_them(
     assert settings.f3_min_auroc == Fraction(3, 5)
     assert (settings.green_at_least, settings.red_at_most) == (Fraction(3, 100), Fraction(-4, 100))
     assert (settings.saved, settings.untrained) == ((1, 2, 3), 0)
-    assert dict(settings.runs) == {}  # pinned once the runs have ended
+    assert sorted(settings.runs) == [
+        (arm, number, fold) for arm in ("b0", "cpg") for number in (1, 2) for fold in range(1, 6)
+    ]  # pinned on 2026-12-05, once the runs had ended
     first = settings.rng().integers(0, 2**32, 4)
     expected = np.random.default_rng(item_seed(114, "pilot2", "bootstrap")).integers(0, 2**32, 4)
     assert first.tolist() == expected.tolist()
