@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The pins of the follow-up checks' training runs, listed on 2026-12-05 by `scripts/list_followup_runs.py` on OMNI once every run had ended, with nothing left out: the 10 runs of `cpg_noref` in `configs/pilot/noref.yaml` and the second pilot's 20 runs of B0 and CPG in `configs/pilot2/evaluate.yaml`, each by its folder and the SHA-256 of its `scores.parquet` and of its `run.json`. The config tests pin both blocks.
+- 2026-12-05, exploratory and not fixed in advance (asked for after the pilot's and the voice model's results were read): `scripts/explore_voice_model_rev.py` (CPU job `scripts/slurm/explore_voice_model_rev.sbatch`) runs the voice model's job unchanged on the `rev` clips instead of `x0`, to see whether removing the words also removes the voice signal. Only the measures taken from the sound change; the timing measures come from the word and turn times. No rule reads it: it writes `derived/voice_model_rev/run-<job id>/` with no band and no reading.
+
 ## [0.1.4] - 2026-12-05
 
 ### Added
