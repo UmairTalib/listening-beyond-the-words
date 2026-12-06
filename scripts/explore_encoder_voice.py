@@ -18,39 +18,54 @@ What is left is the voice part (with the rhythm and the fillers, which x1 lacks)
      probe's grid) on the participant means, on the pilot's 10 fold-runs (rounds 1 and 2):
      probe_x0 and probe_x1 on the pooled outputs; voice_only_x0, the PRIMARY number, on x0's
      residuals after x1's prediction, centred within gender; leak_control_x1, the mirror (x1's
-     residuals after x0's prediction), which can only find the label if the method lets word
-     information through.
+     residuals after x0's prediction), a check for word information that the residuals keep.
+     It leans low: x1's synthetic voices are balanced against the label over all participants
+     but not within the folds, so a probe that sees them learns each training set's tilt,
+     which its test fold reverses (the reference row ref_tts_voice shows the size of this
+     pull on the pinned folds).
   B. The voice model's strongest measures, the affect model's three ratings of each x0 clip,
      rebuilt from the encoder output of x0 and of x1 by the same cross-fitted maps, then the
      voice model's fixed classifier on each participant's mean and SD of the rebuilt ratings.
 References, computed here: gender alone and the real affect measures (the voice model's own
-rows, which must come out again).
+rows, which must come out again), and, reported only, the x1 voice alone (ref_tts_voice).
 
-The bar, fixed and posted before any number existed (2026-12-05):
-  Main number: voice_only_x0, the mean AUROC over the 10 fold-runs.
-  - 0.60 or more: yes, the encoder passes depression-relevant voice information on
-  - 0.55 or less: no sign that it does
-  - in between: unclear
-  - Leak check: if leak_control_x1 reaches 0.60, the main number is not read.
-  Second check: rebuilt_affect_x0 minus rebuilt_affect_x1. +0.03 or more: the encoder carries
-  the affect signal's depression information beyond the words; -0.03 or less: the words-only
-  version does better; in between: no visible difference. If the main number says no but this
-  says yes, the verdict is mixed.
-  Read on point estimates, compared exactly; 80% and 95% intervals from 10,000 draws beside.
-Built-in checks: the kept x0 vectors, gender alone (0.5599) and the real affect measures
-(0.7278) must come out again, or the job stops before any probe; probe_x0's round 1 must
-reproduce the step-12b probe (0.6600), or the main number is not read.
+The bar, fixed and posted before any number existed (2026-12-05), as the code applies it:
+  Main number: voice_only_x0, the mean AUROC over the 10 fold-runs, compared exactly.
+  - 0.60 or more: "yes: the encoder passes depression-relevant voice information on"
+  - 0.55 or less: "no sign that the encoder passes depression-relevant voice information on"
+  - in between: "unclear"
+  - If probe_x0's round 1 misses the step-12b probe by more than 0.02 (check P "failed"), the
+    main number is "not readable: the x0 features do not reproduce the step 12b probe"; this
+    comes first. Otherwise, if leak_control_x1 reaches 0.60, it is "not readable: the
+    word-leak control reaches 0.60".
+  Second check: D = rebuilt_affect_x0 minus rebuilt_affect_x1. +0.03 or more: "the encoder
+  carries the affect signal's depression information beyond the words"; -0.03 or less: "the
+  words-only version does better"; otherwise "no visible difference".
+  Verdict: main "yes" gives YES; main "no sign" with D of +0.03 or more gives MIXED; main "no
+  sign" otherwise gives NO; "unclear" gives UNCLEAR and "not readable" gives NOT READABLE,
+  each with the second check's reading. Every other row is reported only. Read on point
+  estimates; 80% and 95% intervals from 10,000 draws beside.
+Built-in checks: the kept x0 vectors (in all, fewest, most), gender alone (0.5599) and the
+real affect measures (0.7278, within 0.002) must come out as before, or the job stops before
+any probe; probe_x0's round 1 is "exact", "close" (its mean within 0.02 of step 12b's 0.6600:
+still read) or "failed" (the main number is not read).
 
 Limits: a linear probe on pooled outputs is a lower bound, as the language model reads every
 vector, so a "no" is weaker than a "yes"; the adapter between the encoder and the language
 model is not probed; x1 differs from x0 in more than the voice (no fillers, its own timing),
 so "the voice" here is voice, rhythm and fillers together, and recording conditions count as
 voice too; the residual maps are linear, so word information that one version cannot
-linearly explain in the other can stay (the leak check looks for it); 189 participants and
-wide intervals; exploratory, chosen after many looks at the data.
+linearly explain in the other can stay; x1's synthetic voices are balanced against the label
+but not within the pinned folds, so the rows that see them (probe_x1, leak_control_x1,
+rebuilt_affect_x1) lean below 0.5: the leak check is lenient, and probe_x0 minus probe_x1 and
+the second check lean upward; 189 participants and wide intervals; exploratory, chosen after
+many looks at the data.
 
 Per-segment ratings and features stay in $LBW_WORKSPACE/derived/encoder_voice/prep/; the job
-prints and writes aggregates only.
+prints and writes aggregates only. Each prep part records PREP_VERSION; the analysis takes
+parts of this version only (change it whenever the prep's numbers would change), and a prep
+task never replaces a part that is not whole: such a part is moved aside by hand, with the
+user's OK.
 
 Usage, on OMNI from a clean checkout of the branch exp/encoder-voice-probe:
     srun ... python scripts/explore_encoder_voice.py dry                (3 segments, writes nothing)
@@ -106,6 +121,7 @@ from listening_beyond_words.probe import (
     resampled_r2,
 )
 from listening_beyond_words.reports import write_table
+from listening_beyond_words.revoice import assign_voices
 from listening_beyond_words.runinfo import (
     Progress,
     StepError,
@@ -143,6 +159,7 @@ TABLE = "encoder_voice.csv"
 VIEWS = ("x0", "x1")
 TASKS = 8  # the prep array's tasks: np.array_split of the sorted segments
 ROUNDS = (1, 2)  # the 10 fold-runs of both rounds
+PREP_VERSION = 1  # what the prep's numbers are; a part without the field is of version 1
 PROGRESS_EVERY = 100  # segments between two progress lines of a prep task
 DRY_SEGMENTS = 3
 SEED, RESAMPLES, LEVELS = 116, 10_000, (0.8, 0.95)  # seed 116: no other step uses it
@@ -160,7 +177,9 @@ VISIBLE = Fraction(3, 100)  # the second check's step, the pilot's own threshold
 
 # Reference values: step 12b (reports/pilot/probe.csv; run 12633359) and step 15
 # (reports/pilot/voice_model.csv; run 12703323).
-KEPT_X0 = (4_048_312, 320, 1_841)  # kept x0 vectors: in all (mean 688.1373448920618), fewest, most
+# Kept x0 vectors in all (mean 688.1373448920618), fewest and most, as step 12b's run.json
+# records them; the first analysis (job 12709093) passed this check.
+KEPT_X0 = (4_048_312, 320, 1_841)
 GENDER_FOLDS = (
     0.569023569023569,
     0.5505050505050505,
@@ -201,8 +220,6 @@ READ_NO = "no sign that the encoder passes depression-relevant voice information
 READ_UNCLEAR = "unclear"
 READ_LEAK = "not readable: the word-leak control reaches 0.60"
 READ_BROKEN = "not readable: the x0 features do not reproduce the step 12b probe"
-READ_LEAK_FINE = "below 0.60: the residual method does not let the words through"
-READ_LEAK_BAD = "0.60 or more: the residual method lets the words through"
 READ_BEYOND = "the encoder carries the affect signal's depression information beyond the words"
 READ_WORDS = "the words-only version does better"
 READ_NONE = "no visible difference"
@@ -217,6 +234,10 @@ LIMITS = (
     " voice, rhythm and fillers together, and recording conditions count as voice too",
     "the residual maps are linear: word information that one version cannot linearly explain in"
     " the other can stay (the leak check looks for it)",
+    "x1's synthetic voices are balanced against the label but not within the pinned folds, so the"
+    " rows that see them (probe_x1, leak_control_x1, rebuilt_affect_x1) lean below 0.5: the leak"
+    " check is lenient, and probe_x0 minus probe_x1 and the second check lean upward"
+    " (ref_tts_voice shows the pull)",
     "189 participants and wide intervals; exploratory, chosen after many looks at the data",
 )
 
@@ -244,6 +265,7 @@ class People:
         female: Whether each participant is a woman.
         partitions: The pinned partitions (``session``, ``round``, ``fold``).
         folds: For each round, each participant's test fold.
+        genders: Each participant's gender as the labels give it.
     """
 
     labels: pd.Series
@@ -251,6 +273,7 @@ class People:
     female: np.ndarray
     partitions: pd.DataFrame
     folds: dict[int, np.ndarray]
+    genders: pd.Series
 
 
 def load_people(workspace: Workspace, config: Mapping[str, Any]) -> People:
@@ -270,7 +293,28 @@ def load_people(workspace: Workspace, config: Mapping[str, Any]) -> People:
             raise StepError(f"round {number} of the pinned partitions does not hold the 189 once")
         folds[number] = found.to_numpy(dtype=np.int64)
     y = labels.to_numpy(dtype=np.int64)
-    return People(labels, y, (genders == FEMALE).to_numpy(dtype=bool), partitions, folds)
+    female = (genders == FEMALE).to_numpy(dtype=bool)
+    return People(labels, y, female, partitions, folds, genders.astype(str))
+
+
+def tts_second_voice(people: People, config: Mapping[str, Any]) -> np.ndarray:
+    """Whether each participant's x1 clips use the second synthetic voice of their gender.
+
+    By the x1 build's own rule (revoice.assign_voices with the pinned labels and the voices
+    of data.yaml): within each gender, by PHQ-8 class and then ID, the voices in turn.
+    """
+    voices = {str(name): list(names) for name, names in config["views"]["x1"]["voices"].items()}
+    frame = pd.DataFrame(
+        {"label": people.y, "gender": people.genders.to_numpy()},
+        index=pd.Index([int(session) for session in people.labels.index], dtype=np.int64),
+    )
+    chosen = assign_voices(frame, voices)
+    return np.array(
+        [
+            float(chosen[int(session)] == voices[str(gender)][1])
+            for session, gender in zip(frame.index, frame["gender"], strict=True)
+        ]
+    )
 
 
 @dataclass
@@ -445,6 +489,7 @@ def part_done(workspace: Workspace, task: int) -> bool:
         record.get("status") == "done"
         and record.get("task") == task
         and record.get("tasks") == TASKS
+        and record.get("prep_version", 1) == PREP_VERSION
         and record.get("npz_sha256") == digest
     )
 
@@ -465,6 +510,11 @@ def prep(task: int) -> None:
     if part_done(workspace, task):
         say(f"{NOTE}\ntask {task}: its part is done already and matches its record; kept")
         return
+    if data_path.exists() or record_path.exists():
+        raise StepError(
+            f"task {task}: its part exists but is not whole or is of another prep version; a job"
+            " never replaces earlier output, so move it aside by hand (with the user's OK) first"
+        )
     data_path.parent.mkdir(parents=True, exist_ok=True)
     segments = task_segments(context, task)
     affect, silence, threads = load_affect(workspace, voice_settings())
@@ -510,6 +560,7 @@ def prep(task: int) -> None:
             "status": "done",
             "task": task,
             "tasks": TASKS,
+            "prep_version": PREP_VERSION,
             "segments": len(found.segments),
             "width": context.width,
             "kept": kept,
@@ -545,13 +596,13 @@ def dry() -> None:
     segments = task_segments(context, 0)[:DRY_SEGMENTS]
     affect, silence, threads = load_affect(workspace, voice_settings())
     found = measure(workspace, config, context, segments, affect)
+    kept_any = all(bool((values > 0).all()) for values in found.kept.values())
     say(
         f"dry: caches checked, {len(context.segments):,} segments, width {context.width};"
         f" affect on {threads} threads, silence {', '.join(f'{value:.6f}' for value in silence)};"
         f" {len(segments)} segments: ratings {found.ratings.shape}, features"
         f" {found.features['x0'].shape} and {found.features['x1'].shape}, all finite; kept vectors"
-        f" x0 {int(found.kept['x0'].min())} to {int(found.kept['x0'].max())}, x1"
-        f" {int(found.kept['x1'].min())} to {int(found.kept['x1'].max())}; seconds per segment:"
+        f" in every segment of both views: {'yes' if kept_any else 'no'}; seconds per segment:"
         f" affect {found.seconds['affect'] / len(segments):.2f}, pooling"
         f" {found.seconds['pooling'] / len(segments):.2f}; draws {counts.shape}"
     )
@@ -572,6 +623,8 @@ class Arrays:
         y: Each participant's label, shape (P,).
         female: Whether each participant is a woman, shape (P,).
         folds: For each round, each participant's test fold, shape (P,).
+        tts: Whether each participant's x1 clips use the second synthetic voice of their
+            gender, shape (P,); None leaves out the reference row ref_tts_voice.
     """
 
     e0: np.ndarray
@@ -581,6 +634,7 @@ class Arrays:
     y: np.ndarray
     female: np.ndarray
     folds: dict[int, np.ndarray]
+    tts: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -755,7 +809,7 @@ def references(arrays: Arrays, settings: Settings) -> dict[str, list[FoldRun]]:
     places = np.arange(len(arrays.y))
     gender = arrays.female.astype(np.float64)[:, None]
     affect = mean_and_sd(arrays.ratings, arrays.owner, places)
-    return {
+    found = {
         "ref_gender": fold_runs(
             gender,
             arrays.y,
@@ -773,6 +827,16 @@ def references(arrays: Arrays, settings: Settings) -> dict[str, list[FoldRun]]:
             "the real affect measures",
         ),
     }
+    if arrays.tts is not None:
+        found["ref_tts_voice"] = fold_runs(
+            np.asarray(arrays.tts, dtype=np.float64)[:, None],
+            arrays.y,
+            arrays.folds,
+            settings.c_fixed,
+            settings.max_iter_fixed,
+            "the x1 voice alone",
+        )
+    return found
 
 
 def plain_probes(arrays: Arrays, settings: Settings, core: Core) -> None:
@@ -1015,8 +1079,9 @@ def build_rows(
     core: Core, references_runs: Mapping[str, list[FoldRun]], counts: np.ndarray
 ) -> dict[str, Row]:
     rows: dict[str, Row] = {}
-    for name in ("ref_gender", "ref_affect_real"):
-        rows[name] = auroc_row(name, "reference", references_runs[name], counts)
+    for name in ("ref_gender", "ref_affect_real", "ref_tts_voice"):
+        if name in references_runs:
+            rows[name] = auroc_row(name, "reference", references_runs[name], counts)
     for name in ("probe_x0", "probe_x1", "voice_only_x0", "leak_control_x1"):
         rows[name] = auroc_row(name, "A", core.runs[name], counts)
     for name in ("rebuilt_affect_x0", "rebuilt_affect_x1"):
@@ -1164,13 +1229,15 @@ def load_parts(workspace: Workspace, context: Context) -> Parts:
             or hashlib.sha256(data).hexdigest() != record.get("npz_sha256")
         ):
             raise StepError(f"the prep's part {task} does not match its record")
+        if record.get("prep_version", 1) != PREP_VERSION:
+            raise StepError(
+                f"the prep's part {task} is of prep version {record.get('prep_version', 1)}, not"
+                f" {PREP_VERSION}: run the prep again (move the old parts aside first)"
+            )
         with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
             for name in pieces:
                 pieces[name].append(np.array(arrays[name]))
         records.append(record)
-    commits = {record.get("commit") for record in records}
-    if len(commits) != 1:
-        raise StepError(f"the prep's parts come from {len(commits)} commits, not one")
     segments = np.concatenate(pieces["segments"]).astype(str)
     if len(set(segments.tolist())) != len(segments) or set(segments.tolist()) != set(
         context.segments
@@ -1255,10 +1322,16 @@ def analyse() -> None:
         caches={view: dict(cache.pin) for view, cache in context.caches.items()},
         affect={"repo_id": affect_pin.repo_id, "revision": affect_pin.revision},
         prep_parts=[
-            {"task": record["task"], "npz_sha256": record["npz_sha256"], "job": record.get("job")}
+            {
+                "task": record["task"],
+                "npz_sha256": record["npz_sha256"],
+                "job": record.get("job"),
+                "commit": record.get("commit"),
+                "prep_version": record.get("prep_version", 1),
+            }
             for record in parts.records
         ],
-        prep_commit=parts.records[0].get("commit"),
+        prep_commits=sorted({str(record.get("commit")) for record in parts.records}),
     )
     info["settings"] = {
         "ridge_alphas": list(settings.alphas),
@@ -1283,13 +1356,24 @@ def analyse() -> None:
     checks: dict[str, Any] = {"kept_x0": check_kept(parts.kept0)}
     info["results"]["checks"] = checks
     write_json(run_dir / "run.json", info)
+    prep_commits = ", ".join(commit[:7] for commit in info["inputs"]["prep_commits"])
     say(
         f"{NOTE}\npeople: {len(people.y)} participants ({int(people.y.sum())} positive,"
         f" {int(people.female.sum())} women); {RESAMPLES:,} draws, {redraws} drawn again;"
-        f" {len(parts.segments):,} segments from {TASKS} prep parts (commit"
-        f" {str(parts.records[0].get('commit'))[:7]}); kept x0 vectors as step 12b"
+        f" {len(parts.segments):,} segments from {TASKS} prep parts of prep version"
+        f" {PREP_VERSION} (made at {prep_commits}; this job at"
+        f" {str(info['commit'])[:7]}); kept x0 vectors as step 12b"
     )
-    arrays = Arrays(parts.e0, parts.e1, parts.ratings, owner, people.y, people.female, people.folds)
+    arrays = Arrays(
+        parts.e0,
+        parts.e1,
+        parts.ratings,
+        owner,
+        people.y,
+        people.female,
+        people.folds,
+        tts_second_voice(people, config),
+    )
     refs = references(arrays, settings)
     checks["gender"] = check_gender(refs["ref_gender"])
     checks["affect"] = check_affect(refs["ref_affect_real"])
@@ -1315,9 +1399,6 @@ def analyse() -> None:
     )
     affect = read_affect(rows["rebuilt_affect_x0_minus_rebuilt_affect_x1"].mean)
     rows["voice_only_x0"].reading = primary[1]
-    rows["leak_control_x1"].reading = (
-        READ_LEAK_BAD if rows["leak_control_x1"].mean >= LEAK_AT else READ_LEAK_FINE
-    )
     rows["rebuilt_affect_x0_minus_rebuilt_affect_x1"].reading = affect[1]
     final = verdict(primary, affect)
     records = [row_record(row) for row in rows.values()]
@@ -1329,6 +1410,11 @@ def analyse() -> None:
         "the residual maps' test R² (mean over the targets and the 10 fold-runs): x1 explains"
         f" {np.mean(core.map_r2['x1_to_x0']):.4f} of x0's pooled output, x0 explains"
         f" {np.mean(core.map_r2['x0_to_x1']):.4f} of x1's"
+    )
+    say(
+        f"the x1 voice alone (ref_tts_voice) {float(rows['ref_tts_voice'].mean):.4f}: how far the"
+        " folds pull the rows that see x1's voice (probe_x1, leak_control_x1, rebuilt_affect_x1)"
+        " from 0.5"
     )
     say(f"cited, not computed here: the voice model's 109 measures in the clips {IN_CLIPS_109:.4f}")
     say(f"reading: {primary[1]}; the affect check: {affect[1]}")
