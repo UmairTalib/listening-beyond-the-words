@@ -524,32 +524,40 @@ def listed(folder: str, sha256: str) -> Kept:
 def record_problems(
     record: Mapping[str, Any], launch: str, chosen: str, tolerance: float, run: str | None
 ) -> list[str]:
-    """What the record of a scores file of this test says against it, where it says it."""
+    """What keeps the record of a scores file of this test from being read.
+
+    A record counts only if it says all that scripts/wordfree_score.py writes: status done,
+    no flagged part and no z that is not finite, an x0 check whose largest gap is a finite
+    number within the tolerance, the chosen version as its view, this launch
+    (exploratory.launch) and, for a pilot run's file (``run`` given), that run. A key that
+    is missing is a problem, as a wrong value is.
+    """
     problems = []
-    status = record.get("status", "done")
+    status = record.get("status")
     if status != "done":
-        problems.append(f"it says {status!r}")
+        problems.append(f"it says {status!r}, not 'done'")
     for key in ("watch_flagged", "non_finite"):
-        value = record.get(key)
+        if key not in record:
+            problems.append(f"it does not record {key}")
+            continue
+        value = record[key]
         if value:
             count = len(value) if isinstance(value, list | dict) else value
             problems.append(f"{key} is {count}")
-    check = record.get("x0_check")
-    if isinstance(check, Mapping) and "largest_gap" in check:
-        gap = check["largest_gap"]
-        if (
-            isinstance(gap, bool)
-            or not isinstance(gap, int | float)
-            or not math.isfinite(gap)
-            or gap > tolerance
-        ):
-            problems.append(f"its x0 check found a gap above {tolerance:g}, or none")
-    if run is not None and "run" in record and record["run"] != run:
-        problems.append(f"it names another run than {run}")
-    if "view" in record and record["view"] != chosen:
-        problems.append(f"it holds another view than {chosen}")
-    if nested(record, "exploratory", "launch") not in (None, launch):
-        problems.append("it belongs to another launch")
+    gap = nested(record, "x0_check", "largest_gap")
+    if (
+        isinstance(gap, bool)
+        or not isinstance(gap, int | float)
+        or not math.isfinite(gap)
+        or gap > tolerance
+    ):
+        problems.append(f"its x0 check found a gap above {tolerance:g}, or none")
+    if run is not None and record.get("run") != run:
+        problems.append(f"it names another run than {run}, or none")
+    if record.get("view") != chosen:
+        problems.append(f"it holds another view than {chosen}, or names none")
+    if nested(record, "exploratory", "launch") != launch:
+        problems.append("it belongs to another launch, or names none")
     return problems
 
 
@@ -565,9 +573,9 @@ def read_listed(
 ) -> tuple[dict[str, pd.Series], str]:
     """A scores file of this test, scores-<build>/<name>.parquet, by its record <name>.json.
 
-    The record must list the file's SHA-256 (scores_sha256) and say nothing against it
-    (``record_problems``); the file must hold exactly the segments given of each view, each
-    z finite (followup.read_scores).
+    The record must list the file's SHA-256 (scores_sha256) and say all that a done record
+    of this launch, version and run says (``record_problems``); the file must hold exactly
+    the segments given of each view, each z finite (followup.read_scores).
 
     Returns:
         Each participant's exact score by view, and the file's SHA-256.

@@ -33,7 +33,8 @@ runs/wordfree/wordfree-<arm>-r<round>-f<fold>-<time>/. Only these globals of tra
   release_guard        no release tag: the branch and its commit (wordfree_common.release_note)
   pinned_cache         asked for x2, it gives W's pinned cache under the name x2
   read_pins            W's cache also under its own name, which the scoring reads
-  start                the scored views x0 and W; the block "exploratory" in run.json
+  start                the scored views x0 and W; the block "exploratory" in run.json, which
+                       names them (scoring_views; config.resolved keeps the arm file's rev)
   rules_lines          one log line names this study instead of the second pilot
 A run of the study "wordfree" gets check F1 on every run and F2 on every CPG run
 (train.rule_readings); no allowed rule and no F5 is read. Its run.json records F1 in
@@ -349,7 +350,10 @@ def start_of(
                 f" {STUDY}, not {run.arm.arm} on {', '.join(run.arm.views)} in {run.study}"
             )
         run.arm = scoring_views(run.arm, chosen)
-        run.info["exploratory"] = dict(record)
+        # The views that the run scores, from the arm that scores them (train.score); the
+        # resolved config in run.json is the arm file as it stands, which names rev.
+        views = list(run.arm.shared.scoring.views)
+        run.info["exploratory"] = {**record, "scoring_views": views}
         run.save()
         log(NOTE)
         log(

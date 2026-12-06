@@ -337,8 +337,10 @@ def test_the_start_wrapper_sets_the_scored_views_and_the_exploratory_record() ->
     run = wordfree_train.start_of(fake_start("cpg"), CHOSEN, RECORD, logged.append)("state", 0.0)
     assert run.arm.shared.scoring.views == ("x0", CHOSEN)
     assert run.arm.views == ("x1", "x0", "x2")
-    assert run.info == {"exploratory": RECORD}
-    assert saved == [{"exploratory": RECORD}]
+    # The record names the views that the run scores, as the arm that scores holds them.
+    record = {**RECORD, "scoring_views": ["x0", CHOSEN]}
+    assert run.info == {"exploratory": record}
+    assert saved == [{"exploratory": record}]
     assert logged[0] == wordfree_common.NOTE
     assert f"{CHOSEN} takes the place of x2" in logged[1]
     for arm, study in (("cpg", "pilot"), ("b0", "wordfree")):

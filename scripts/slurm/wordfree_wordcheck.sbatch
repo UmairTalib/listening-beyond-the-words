@@ -8,8 +8,9 @@
 # $LBW_WORKSPACE/derived/wordcheck/run-<job id>/ and its data config
 # $LBW_WORKSPACE/derived/wordfree/configs/data-<job id>.yaml, and prints aggregate numbers
 # only. In the pilot the word check of four views, the voice measures of two among them, took
-# 99 minutes; three versions without voice measures take less, and 6 hours leave room for
-# windows that Whisper decodes again.
+# 99 minutes; three versions without voice measures take about 1.3 hours, up to about 5 if
+# Whisper loops on the new clips. The limit, 12 hours, is that of check_views.sbatch: a job
+# killed at its limit loses the whole run.
 #
 # Submitted by scripts/wordfree_submit.sh (checks), after the build job, as
 #   scripts/slurm/submit.sh --dependency=afterok:<build job> wordfree_wordcheck <build job>
@@ -21,7 +22,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=06:00:00
+#SBATCH --time=12:00:00
 set -euo pipefail
 source scripts/slurm/common.sh
 

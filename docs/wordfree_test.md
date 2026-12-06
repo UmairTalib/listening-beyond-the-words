@@ -48,7 +48,7 @@ Call the chosen version W.
 
 ## Compute
 
-Step 1 and 2: about 1.3 GPU-hours (the word check of three versions) and about 110 CPU core-hours (the clips and three runs of the voice model, about 2.2 hours each in parallel). Step 3: about 25.5 GPU-hours with both rounds (20 training runs at the pilot's 1.15 GPU-hours each, about 23; the cache and its check about 0.6; the scoring about 1.9), or about 13 with round 1 only. The pilot's budget is about 100 GPU-hours, of which 67.11 were used before this test.
+Step 1 and 2: about 1.3 GPU-hours (the word check of three versions; up to about 5 if Whisper loops on the new clips) and about 110 CPU core-hours (the clips and three runs of the voice model, about 2.2 hours each in parallel). Step 3: about 26 GPU-hours with both rounds (20 training runs at the pilot's 1.15 GPU-hours each, about 23; the cache and its check about 0.6; the scoring about 2.5), or about 13.5 with round 1 only. The pilot's budget is about 100 GPU-hours, of which 67.11 were used before this test.
 
 ## Limits
 
@@ -61,17 +61,54 @@ Step 1 and 2: about 1.3 GPU-hours (the word check of three versions) and about 1
 
 ## How it runs
 
-From any machine that reaches OMNI, the first command makes the test's own clone `~/lbw-wordfree` on OMNI if it is missing, updates it, and submits steps 1 and 2: the clips (CPU), then the word check (GPU) and the voice model on each version (three CPU jobs), then the verdict (CPU), chained by Slurm. The second command submits step 3 and refuses unless step 2's verdict chose a version:
+From any machine that reaches OMNI, the first command makes the test's own clone `~/lbw-wordfree` on OMNI if it is missing and submits steps 1 and 2: the clips (CPU), then the word check (GPU) and the voice model on each version (three CPU jobs), then the verdict (CPU), chained by Slurm. The second command submits step 3 and refuses unless step 2's verdict chose a version: the cache of W and its check, then the scoring, then the retraining, at most 10 runs at a time, so that the test never holds more than 10 GPUs, then the analysis (`train --round1-only` retrains round 1 only). The third command shows the state of the newest launch.
 
 ```bash
-ssh omni 'bash -lc "test -d ~/lbw-wordfree || git clone -q -b exp/word-free-clips https://github.com/UmairTalib/listening-beyond-the-words.git ~/lbw-wordfree; cd ~/lbw-wordfree && git pull -q --ff-only && bash scripts/wordfree_submit.sh checks"'
+ssh omni 'bash -lc "test -d ~/lbw-wordfree || git clone -q -b exp/word-free-clips https://github.com/UmairTalib/listening-beyond-the-words.git ~/lbw-wordfree; bash ~/lbw-wordfree/scripts/wordfree_submit.sh checks"'
 ```
 
 ```bash
-ssh omni 'bash -lc "cd ~/lbw-wordfree && git pull -q --ff-only && bash scripts/wordfree_submit.sh train"'
+ssh omni 'bash -lc "bash ~/lbw-wordfree/scripts/wordfree_submit.sh train"'
 ```
+
+```bash
+ssh omni 'bash -lc "bash ~/lbw-wordfree/scripts/wordfree_submit.sh status"'
+```
+
+Before it submits anything, the launcher refuses while another run of it holds its lock or any job of the test waits or runs; only then does it bring the clone to the branch's pushed commit, fast-forward only, and start again from the updated files. A job refuses to start if the clone moved after the job was submitted, so the clone is never pulled by hand while a job of the test waits or runs.
 
 The jobs read the pilot's pins and models and write only new folders, listed in `scripts/wordfree_common.py`; per-segment and per-participant numbers stay in the workspace, and the jobs print aggregates only.
+
+## If a job fails
+
+The third command above lists the launch's jobs (sacct), the verdict and the newest analysis and, when step 2's verdict is incomplete or step 3's newest analysis read nothing, the lines below for a failed job of that step, with the launch's IDs. The log of a job, or of one task of an array, is `$LBW_WORKSPACE/logs/slurm/<JobName>-<JobIDRaw>.log`. Once no job of its step waits or runs any more, a failed job is submitted again by hand, on OMNI from `~/lbw-wordfree`, with the same job file and arguments; it gets a new ID, and the job that reads it is submitted again with that ID. If the fault needs a code change, push it first; then, while no job of the test waits or runs (`squeue -u $USER`), bring the clone to it with `git -C ~/lbw-wordfree pull --ff-only`.
+
+- **Step 1, the clips.** Nothing after them runs: the first command above starts a new launch.
+- **Step 2, the word check or a voice job.** The verdict then finds an input missing or not finished. It writes `derived/wordfree/verdict-<build>/incomplete-<verdict job>.json` (the same fields, outcome "incomplete: ...", no version chosen) and no `verdict.json`, so it does not block a later verdict of the same launch, and it prints how to recover. Submit each failed job again (a voice job that its time guard stopped, with `--partition=medium --time=20:00:00` before the job's name), then a new verdict job with the new IDs in place of the failed ones. A verdict job that failed itself goes again alone, without `--dependency`.
+
+```bash
+scripts/slurm/submit.sh wordfree_wordcheck <build>
+scripts/slurm/submit.sh wordfree_voice <build> <version>
+scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :> wordfree_verdict <build> <word-check job> <voice job of shuf> <voice job of shufl> <voice job of flat>
+```
+
+- **Step 3, a scoring or a training task.** Submit each failed task again (sacct's JobID is `<array>_<task>`; several in one line as `--array=3,12`, and more than 10 with `%10` at the end), then a new analysis job that waits for it; `<rounds>` is `1,2`, or `1` with `--round1-only`. The scoring keeps the runs that it has scored already, and the analysis counts, for each arm, round and fold, the done run that started first. An analysis job that failed itself goes again alone, without `--dependency`.
+
+```bash
+scripts/slurm/submit.sh --array=<task> wordfree_score <build> <cache job> <verify job> <rounds>
+scripts/slurm/submit.sh --array=<task> wordfree_train <build> <cache job> <verify job> <rounds>
+scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :> wordfree_analyse <build> <rounds>
+```
+
+- **Step 3, the cache of W or its check.** The scoring and the training never start. Submit the chain again from the failed job on, each line with the new IDs of the lines before it (round 1 only: `--array=0-3`, `--array=0-9%10` and `1`).
+
+```bash
+scripts/slurm/submit.sh wordfree_cache cache <build>
+scripts/slurm/submit.sh --dependency=afterok:<cache job> --kill-on-invalid-dep=yes wordfree_cache verify <build> <cache job>
+scripts/slurm/submit.sh --array=0-6 --dependency=afterok:<verify job> --kill-on-invalid-dep=yes wordfree_score <build> <cache job> <verify job> 1,2
+scripts/slurm/submit.sh --array=0-19%10 --dependency=afterok:<verify job>,afterany:<score job> --kill-on-invalid-dep=yes wordfree_train <build> <cache job> <verify job> 1,2
+scripts/slurm/submit.sh --dependency=afterany:<score job>:<train job> wordfree_analyse <build> 1,2
+```
 
 ## Results
 

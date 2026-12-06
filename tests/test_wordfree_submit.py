@@ -39,16 +39,27 @@ JOBS = (
 KILL = "--kill-on-invalid-dep=yes"
 
 # Fake commands: each logs its arguments to $FAKE_DIR/<command>.log, one call per line,
-# separated by tabs.
+# separated by tabs. sbatch and squeue also log to <command>.lock whether the launcher's lock
+# folder exists when they are called (held or free).
+LOCK_STATE = """
+state=free
+[ ! -d "${LBW_WORKSPACE:-}/derived/wordfree/.launcher.lock" ] || state=held
+"""
 FAKES = {
     "sbatch": r"""#!/usr/bin/env bash
 # Answers like sbatch with increasing job IDs from 1001: with --parsable the ID alone (plus
 # $FAKE_SBATCH_SUFFIX), else sbatch's sentence. FAKE_SBATCH_FAIL_AT=<n> fails call n and
-# FAKE_SBATCH_GARBLE_AT=<n> answers call n without an ID.
+# FAKE_SBATCH_GARBLE_AT=<n> answers call n without an ID. sbatch.env gets the launcher's
+# LBW_WF_UPDATED_TO as the job would see it, one line per call.
 set -eu
 count=$(($(cat "$FAKE_DIR/sbatch.count" 2> /dev/null || echo 0) + 1))
 echo "$count" > "$FAKE_DIR/sbatch.count"
 (IFS=$'\t'; printf '%s\n' "$*") >> "$FAKE_DIR/sbatch.log"
+printf '%s\n' "${LBW_WF_UPDATED_TO-unset}" >> "$FAKE_DIR/sbatch.env"
+"""
+    + LOCK_STATE
+    + r"""
+echo "$state" >> "$FAKE_DIR/sbatch.lock"
 if [ "${FAKE_SBATCH_FAIL_AT:-0}" = "$count" ]; then
   echo "sbatch: error: Batch job submission failed: fake failure" >&2
   exit 1
@@ -72,6 +83,10 @@ fi
 # -o %j; FAKE_SQUEUE_FAIL=1 fails.
 set -eu
 (IFS=$'\t'; printf '%s\n' "$*") >> "$FAKE_DIR/squeue.log"
+"""
+    + LOCK_STATE
+    + r"""
+echo "$state" >> "$FAKE_DIR/squeue.lock"
 if [ -n "${FAKE_SQUEUE_FAIL:-}" ]; then
   echo "squeue: error: fake failure" >&2
   exit 1
@@ -370,9 +385,18 @@ def test_checks_submits_the_clips_then_the_checks_of_each_version_then_the_verdi
     ):
         assert f"{launcher.workspace}/{folder}" in result.stdout
     assert "about 2.5 hours after the jobs start" in result.stdout
+    assert "up to about 5 if Whisper loops" in result.stdout
+    assert "about 110 CPU core-hours" in result.stdout
     assert "bash scripts/wordfree_submit.sh train" in result.stdout
-    # The script writes nothing into the clone, so its checkout stays clean for the jobs.
+    assert "ssh omni 'bash -lc \"bash ~/lbw-wordfree/scripts/wordfree_submit.sh train\"'" in (
+        result.stdout
+    )
+    # The script writes nothing into the clone, so its checkout stays clean for the jobs. It
+    # held its lock from the job guard to the last submission, then gave it back.
     assert launcher.git("status", "--porcelain") == ""
+    assert (launcher.fake / "squeue.lock").read_text(encoding="utf-8").split() == ["held"]
+    assert (launcher.fake / "sbatch.lock").read_text(encoding="utf-8").split() == ["held"] * 6
+    assert files(launcher.records()) == ["launch-1001.json"]
 
 
 def test_the_versions_and_their_order_come_from_the_settings(launcher: Launcher) -> None:
@@ -411,7 +435,7 @@ def test_a_failed_submission_cancels_the_jobs_submitted_before_it(launcher: Laun
     assert len(launcher.calls("sbatch")) == 3
     assert launcher.calls("scancel") == [["1001", "1002"]]
     assert "lbw-wf-voice-shuf failed" in result.stderr
-    assert not launcher.records().exists()
+    assert files(launcher.records()) == []  # no record, and the lock given back
 
 
 def test_an_answer_without_a_job_id_stops_and_cancels_the_jobs_before_it(
@@ -422,14 +446,14 @@ def test_an_answer_without_a_job_id_stops_and_cancels_the_jobs_before_it(
     assert len(launcher.calls("sbatch")) == 2
     assert launcher.calls("scancel") == [["1001"]]
     assert "no job ID in sbatch's answer for lbw-wf-wordcheck" in result.stderr
-    assert not launcher.records().exists()
+    assert files(launcher.records()) == []
 
 
 def test_a_failed_first_submission_cancels_nothing(launcher: Launcher) -> None:
     result = launcher.run("checks", FAKE_SBATCH_FAIL_AT="1")
     assert result.returncode == 1
     assert launcher.calls("scancel") == []
-    assert not launcher.records().exists()
+    assert files(launcher.records()) == []
 
 
 # Step 3 ------------------------------------------------------------------------------------
@@ -460,7 +484,7 @@ def test_train_submits_the_cache_its_check_the_scoring_the_retraining_and_the_an
             "train",
             "wordfree_train",
             *("1001", "1007", "1008", "1,2"),
-            options=("--array=0-19%10", "--dependency=afterok:1008", KILL),
+            options=("--array=0-19%10", "--dependency=afterok:1008,afterany:1009", KILL),
         ),
         launcher.sbatch(
             "analyse",
@@ -487,12 +511,15 @@ def test_train_submits_the_cache_its_check_the_scoring_the_retraining_and_the_an
     assert "shufl passes and is chosen" in result.stdout
     logs = launcher.workspace / "logs" / "slurm"
     assert f"{logs}/lbw-wf-cache-1007.log" in result.stdout
-    assert f"{logs}/lbw-wf-train-<task job ID>.log, one per task" in result.stdout
+    # An array task's log is named by its own job ID, which sacct shows as JobIDRaw.
+    assert f"{logs}/lbw-wf-train-<JobIDRaw>.log, one per task" in result.stdout
     assert f"{launcher.workspace}/cache/shufl/run-1007/" in result.stdout
     assert f"{launcher.workspace}/derived/cache_check/run-1008/" in result.stdout
     assert f"{launcher.workspace}/derived/wordfree/scores-1001/" in result.stdout
     assert f"{launcher.workspace}/derived/wordfree/analysis-1011/" in result.stdout
-    assert "about 25.5 with both rounds" in result.stdout
+    assert "about 26 with both rounds (20 training runs at about 1.15 each" in result.stdout
+    assert "the scoring about 2.5" in result.stdout
+    assert "at most 10 GPUs at once" in result.stdout
     assert "67.11" in result.stdout
     assert launcher.git("status", "--porcelain") == ""
 
@@ -528,10 +555,13 @@ def test_the_arrays_follow_the_task_maps_of_the_jobs(
     assert wordfree_score.ROUNDS[text] == wordfree_train.ROUNDS[text] == rounds
     assert tasks(score_array) == wordfree_score.task_count(rounds)
     assert wordfree_train.train_tasks(rounds) == train_tasks
+    # The training waits for the check and for the scoring (1003) to end in any state, so that
+    # at most 10 GPUs run at once.
+    assert "--dependency=afterok:1002,afterany:1003" in train
     if rounds == (1,):
         assert score_array == "--array=0-3"
         assert train_array == "--array=0-9%10"
-        assert "about 13 with round 1 only" in result.stdout
+        assert "about 13.5 with round 1 only (about 26 with both rounds)" in result.stdout
     else:
         assert score_array == "--array=0-6"
         assert train_array == "--array=0-19%10"
@@ -658,8 +688,7 @@ def make_ahead(launcher: Launcher) -> None:
         (make_untracked, "uncommitted changes"),
         (make_modified, "uncommitted changes"),
         (make_other_branch, "not on the test's branch exp/word-free-clips"),
-        (make_behind, "git pull first"),
-        (make_ahead, "git pull first"),
+        (make_ahead, "lacks"),
     ],
 )
 def test_the_checkout_must_be_clean_on_the_branch_and_at_origin(
@@ -674,7 +703,138 @@ def test_the_checkout_must_be_clean_on_the_branch_and_at_origin(
     assert launcher.calls("sbatch") == []
 
 
-@pytest.mark.parametrize("remaining", ["1 days 23 hours", "0 days 5 hours", "expired"])
+def origin_head(launcher: Launcher) -> str:
+    """The commit of the test's branch on origin."""
+    return git(
+        launcher.base, launcher.env, "--git-dir", str(launcher.origin), "rev-parse", BRANCH
+    ).strip()
+
+
+def lock_folder(launcher: Launcher) -> Path:
+    return launcher.records() / ".launcher.lock"
+
+
+@pytest.mark.parametrize("command", ["checks", "train"])
+def test_a_checkout_behind_origin_is_brought_to_it_and_the_updated_launcher_runs(
+    launcher: Launcher, command: str
+) -> None:
+    write_launch(launcher.workspace, "300")
+    write_verdict(launcher.workspace, "300", "shuf", "shuf passes and is chosen")
+    before = launcher.git("rev-parse", "HEAD").strip()
+    make_behind(launcher)
+    new = origin_head(launcher)
+    result = launcher.run(command)
+    assert result.returncode == 0, result.stderr
+    assert f"Updated this checkout from {before[:12]} to {new[:12]}" in result.stdout
+    assert launcher.git("rev-parse", "HEAD").strip() == new
+    assert launcher.git("status", "--porcelain") == ""
+    # The updated launcher checked for waiting jobs again, submitted once, from the new commit,
+    # and kept its own variable out of the jobs' environment.
+    assert launcher.calls("squeue") == [["-h", "-u", "tester", "-o", "%j"]] * 2
+    assert len(launcher.calls("sbatch")) == (6 if command == "checks" else 5)
+    assert set((launcher.fake / "sbatch.env").read_text(encoding="utf-8").split()) == {"unset"}
+    record = "launch-1001.json" if command == "checks" else "train-launch-300.json"
+    assert json.loads((launcher.records() / record).read_text(encoding="utf-8"))["commit"] == new
+    assert f"commit {new[:12]} of {BRANCH}" in result.stdout
+    assert not lock_folder(launcher).exists()  # held across the restart, then given back
+
+
+@pytest.mark.parametrize("command", ["checks", "train"])
+def test_a_checkout_behind_origin_stays_where_it_is_while_a_word_free_job_waits(
+    launcher: Launcher, command: str
+) -> None:
+    write_launch(launcher.workspace, "300")
+    write_verdict(launcher.workspace, "300", "shuf", "shuf passes and is chosen")
+    before = launcher.git("rev-parse", "HEAD").strip()
+    (launcher.fake / "squeue.txt").write_text(
+        "1006 lbw-wf-verdict PENDING Dependency\n", encoding="utf-8"
+    )
+    make_behind(launcher)
+    result = launcher.run(command)
+    assert result.returncode == 1
+    assert "still waiting or running" in result.stderr
+    assert launcher.git("rev-parse", "HEAD").strip() == before  # the waiting job's commit
+    assert launcher.calls("sbatch") == []
+    assert not lock_folder(launcher).exists()
+
+
+def test_origin_moving_again_after_the_update_is_refused_not_followed(
+    launcher: Launcher,
+) -> None:
+    before = launcher.git("rev-parse", "HEAD").strip()
+    make_behind(launcher)
+    # As in the run that an update started, when origin moved once more in between.
+    result = launcher.run("checks", LBW_WF_UPDATED_TO="0" * 40)
+    assert result.returncode == 1
+    assert "moved again" in result.stderr
+    assert "run the command again" in result.stderr
+    assert launcher.git("rev-parse", "HEAD").strip() == before
+    assert launcher.calls("sbatch") == []
+    assert not lock_folder(launcher).exists()
+
+
+def test_a_dry_run_never_updates_the_checkout(launcher: Launcher) -> None:
+    before = launcher.git("rev-parse", "HEAD").strip()
+    make_behind(launcher)
+    result = launcher.run("--dry-run", "checks")
+    assert result.returncode == 0, result.stderr
+    assert "a real run updates it first" in result.stderr
+    assert "would run:" in result.stdout
+    assert launcher.git("rev-parse", "HEAD").strip() == before
+    assert launcher.calls("sbatch") == []
+
+
+def test_the_launcher_that_runs_after_an_update_is_the_pushed_one(launcher: Launcher) -> None:
+    other = launcher.base / "other-clone"
+    git(launcher.base, launcher.env, "clone", "-q", "-b", BRANCH, str(launcher.origin), str(other))
+    path = other / SCRIPT
+    text = path.read_text(encoding="utf-8")
+    line = 'say "Next: bash scripts/wordfree_submit.sh status"'
+    marked = text.replace(line, f'say "a mark of the pushed launcher"; {line}', 1)
+    assert marked != text
+    path.write_text(marked, encoding="utf-8")
+    launcher.git("commit", "-q", "-am", "test: a newer launcher", cwd=other)
+    launcher.git("push", "-q", "origin", BRANCH, cwd=other)
+    result = launcher.run("checks")
+    assert result.returncode == 0, result.stderr
+    assert "a mark of the pushed launcher" in result.stdout
+
+
+def test_a_failing_fetch_is_refused(launcher: Launcher) -> None:
+    shutil.rmtree(launcher.origin)
+    result = launcher.run("checks")
+    assert result.returncode == 1
+    assert f"git fetch origin {BRANCH} failed" in result.stderr
+    assert launcher.calls("sbatch") == []
+
+
+@pytest.mark.parametrize("command", ["checks", "train"])
+def test_a_second_launcher_run_is_refused_while_the_first_holds_the_lock(
+    launcher: Launcher, command: str
+) -> None:
+    write_launch(launcher.workspace, "300")
+    write_verdict(launcher.workspace, "300", "shuf", "shuf passes and is chosen")
+    lock_folder(launcher).mkdir(parents=True)
+    (lock_folder(launcher) / "holder").write_text("login1:4242\n", encoding="utf-8")
+    result = launcher.run(command)
+    assert result.returncode == 1
+    assert f"holds the lock {lock_folder(launcher)} (login1:4242)" in result.stderr
+    assert f"rm -r {lock_folder(launcher)}" in result.stderr
+    assert launcher.calls("squeue") == []  # refused before the job guard
+    # Not even a run that an update started takes a lock that another run holds.
+    result = launcher.run(command, LBW_WF_UPDATED_TO="0" * 40)
+    assert result.returncode == 1
+    assert "holds the lock" in result.stderr
+    assert launcher.calls("sbatch") == []
+    # The lock is left to its holder; a dry run, which submits nothing, needs none.
+    assert (lock_folder(launcher) / "holder").read_text(encoding="utf-8") == "login1:4242\n"
+    assert launcher.run("--dry-run", command).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    ["1 days 23 hours", "0 days 5 hours", "expired", "45 minutes", "1 day 23 hours 59 minutes"],
+)
 def test_a_workspace_with_less_than_two_days_left_is_refused(
     launcher: Launcher, remaining: str
 ) -> None:
@@ -684,6 +844,41 @@ def test_a_workspace_with_less_than_two_days_left_is_refused(
     assert "less than 2 days left" in result.stderr
     assert "ws_extend cpg-thesis 30" in result.stderr
     assert launcher.calls("sbatch") == []
+
+
+@pytest.mark.parametrize(
+    ("here", "by_id", "linked", "refused"),
+    [
+        ("1 days 2 hours", "25 days 3 hours", False, True),
+        ("1 days 2 hours", "25 days 3 hours", True, True),
+        ("25 days 3 hours", "0 days 5 hours", False, False),
+    ],
+)
+def test_the_remaining_time_is_read_from_the_block_of_this_workspace(
+    launcher: Launcher, here: str, by_id: str, linked: bool, refused: bool
+) -> None:
+    # A block of another ID whose directory is LBW_WORKSPACE (as after a move to a new
+    # workspace) is read in place of the block of the ID cpg-thesis.
+    text = ws_list_text(by_id) + (
+        "id: cpg-thesis-2\n"
+        f"     workspace directory  : {launcher.workspace}\n"
+        f"     remaining time       : {here}\n"
+    )
+    (launcher.fake / "ws_list.txt").write_text(text, encoding="utf-8")
+    extra = {}
+    if linked:  # LBW_WORKSPACE names the workspace through a link
+        link = launcher.base / "workspace-link"
+        link.symlink_to(launcher.workspace)
+        extra["LBW_WORKSPACE"] = str(link)
+    result = launcher.run("checks", **extra)
+    if refused:
+        assert result.returncode == 1
+        assert "the workspace cpg-thesis-2 has less than 2 days left (26 hours)" in result.stderr
+        assert "ws_extend cpg-thesis-2 30" in result.stderr
+        assert launcher.calls("sbatch") == []
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "warning" not in result.stderr
 
 
 def test_two_days_left_are_enough(launcher: Launcher) -> None:
@@ -796,7 +991,8 @@ def test_a_dry_run_of_checks_prints_every_submission_and_submits_and_writes_noth
     result = launcher.run("--dry-run", "checks")
     assert result.returncode == 0, result.stderr
     assert launcher.calls("sbatch") == []
-    assert files(launcher.workspace) == before
+    assert files(launcher.workspace) == before  # not even a lock: a dry run takes none
+    assert (launcher.fake / "squeue.lock").read_text(encoding="utf-8").split() == ["free"]
     assert launcher.git("status", "--porcelain") == ""
     shown = [line for line in result.stdout.splitlines() if "would run:" in line]
     assert len(shown) == 6
@@ -826,7 +1022,7 @@ def test_a_dry_run_of_train_prints_every_submission_and_submits_and_writes_nothi
     assert len(shown) == 5
     assert "--job-name=lbw-wf-cache wordfree_cache cache 300 " in shown[0]
     assert (
-        "--job-name=lbw-wf-train --array=0-9%10 --dependency=afterok:DRY2"
+        "--job-name=lbw-wf-train --array=0-9%10 --dependency=afterok:DRY2,afterany:DRY3"
         " --kill-on-invalid-dep=yes wordfree_train 300 DRY1 DRY2 1 "
     ) in shown[3]
     assert "--dependency=afterany:DRY3:DRY4 wordfree_analyse 300 1 " in shown[4]
@@ -846,10 +1042,11 @@ def test_status_lists_the_jobs_of_both_records_and_the_outcome_lines(launcher: L
     assert launcher.run("checks").returncode == 0
     write_verdict(launcher.workspace, "1001", "shufl", "shufl passes and is chosen")
     assert launcher.run("train").returncode == 0
-    analysis = launcher.records() / "analysis-1011"
-    analysis.mkdir(parents=True)
-    run = {"status": "done", "results": {"outcome": "Grey: no visible use of the voice"}}
-    (analysis / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    write_analysis(
+        launcher.workspace,
+        "1011",
+        {"launch": "1001", "status": "done", "results": {"outcome": "Grey: no visible use"}},
+    )
     (launcher.fake / "squeue.txt").write_text(
         "1010_7 lbw-wf-train PENDING JobArrayTaskLimit\n1300 lbw-train-cpg RUNNING None\n",
         encoding="utf-8",
@@ -857,19 +1054,30 @@ def test_status_lists_the_jobs_of_both_records_and_the_outcome_lines(launcher: L
     result = launcher.run("status")
     assert result.returncode == 0, result.stderr
     ids = ",".join(str(job) for job in range(1001, 1012))
-    assert launcher.calls("sacct") == [["-j", ids, "-X", "--format=JobID,JobName%24,State,Elapsed"]]
+    assert launcher.calls("sacct") == [["-j", ids, "-X", SACCT_FORMAT]]
     assert "Word-free test, launch 1001" in result.stdout
     assert "lbw-wf-build" in result.stdout  # sacct's table
+    # An array task's log is named by its own job ID, which sacct shows as JobIDRaw.
+    logs = launcher.workspace / "logs" / "slurm"
+    assert f"Logs: {logs}/<JobName>-<JobIDRaw>.log" in result.stdout
     assert (
         "Verdict (step 2): done; chosen: shufl; outcome: shufl passes and is chosen"
         in result.stdout
     )
-    assert (
-        "Analysis (step 3, job 1011): done; outcome: Grey: no visible use of the voice"
-        in result.stdout
-    )
+    assert "Analysis (step 3, job 1011): done; outcome: Grey: no visible use\n" in result.stdout
+    assert "To complete" not in result.stdout  # nothing failed
     assert "1010_7 lbw-wf-train PENDING JobArrayTaskLimit" in result.stdout
     assert "lbw-train-cpg" not in result.stdout
+
+
+SACCT_FORMAT = "--format=JobID,JobIDRaw,JobName%24,State,Elapsed"
+
+
+def write_analysis(workspace: Path, job: str, run: dict[str, object]) -> None:
+    """The run.json of the analysis job <job>, which names its launch at the top level."""
+    folder = workspace / "derived" / "wordfree" / f"analysis-{job}"
+    folder.mkdir(parents=True)
+    (folder / "run.json").write_text(json.dumps(run), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -898,12 +1106,100 @@ def test_status_reads_the_analysis_outcome_only_where_the_analysis_writes_it(
     write_verdict(launcher.workspace, "300", "shufl", "shufl passes and is chosen")
     assert launcher.run("train").returncode == 0
     if run is not None:
-        analysis = launcher.records() / "analysis-1005"
-        analysis.mkdir(parents=True)
-        (analysis / "run.json").write_text(json.dumps(run), encoding="utf-8")
+        write_analysis(launcher.workspace, "1005", {"launch": "300", **run})
     result = launcher.run("status")
     assert result.returncode == 0, result.stderr
     assert f"Analysis (step 3, job 1005): {shown}\n" in result.stdout
+
+
+NOT_READ = "not read: 1 problem with step 3's runs or scores (all in run.json, results.reasons)"
+
+
+def test_status_shows_the_newest_analysis_of_the_launch_and_lists_the_earlier_ones(
+    launcher: Launcher,
+) -> None:
+    write_launch(launcher.workspace, "300")
+    write_verdict(launcher.workspace, "300", "shufl", "shufl passes and is chosen")
+    assert launcher.run("train").returncode == 0  # the analysis is job 1005
+    write_analysis(
+        launcher.workspace, "1005", {"launch": "300", "status": "done", "outcome": NOT_READ}
+    )
+    write_analysis(launcher.workspace, "998", {"launch": "300", "status": "failed"})
+    write_analysis(
+        launcher.workspace, "1200", {"launch": "300", "status": "done", "outcome": "Grey"}
+    )
+    write_analysis(
+        launcher.workspace, "1300", {"launch": "299", "status": "done", "outcome": "Red"}
+    )
+    write_analysis(launcher.workspace, "1400", {"status": "done", "outcome": "Green"})  # no launch
+    result = launcher.run("status")
+    assert result.returncode == 0, result.stderr
+    assert "Analysis (step 3, job 1200): done; outcome: Grey\n" in result.stdout
+    assert "  earlier analyses of launch 300: 998, 1005\n" in result.stdout
+    assert "Red" not in result.stdout
+    assert "Green" not in result.stdout
+    assert "To complete" not in result.stdout  # the newest analysis read the numbers
+
+
+@pytest.mark.parametrize(
+    "run",
+    [{"status": "done", "outcome": NOT_READ}, {"status": "failed"}],
+)
+def test_status_shows_how_to_complete_step_3_when_the_newest_analysis_read_nothing(
+    launcher: Launcher, run: dict[str, object]
+) -> None:
+    write_launch(launcher.workspace, "300")
+    write_verdict(launcher.workspace, "300", "shufl", "shufl passes and is chosen")
+    assert launcher.run("train", "--round1-only").returncode == 0  # cache 1001, check 1002
+    write_analysis(launcher.workspace, "1005", {"launch": "300", **run})
+    result = launcher.run("status")
+    assert result.returncode == 0, result.stderr
+    assert f"Analysis (step 3, job 1005): {run['status']}; outcome: " in result.stdout
+    assert 'To complete step 3 (docs/wordfree_test.md, section "If a job fails")' in result.stdout
+    for line in (
+        "scripts/slurm/submit.sh --array=<task> wordfree_score 300 1001 1002 1",
+        "scripts/slurm/submit.sh --array=<task> wordfree_train 300 1001 1002 1",
+        "scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :> wordfree_analyse 300 1",
+    ):
+        assert f"    {line}\n" in result.stdout
+
+
+def test_status_shows_the_newest_incomplete_verdict_and_how_to_complete_step_2(
+    launcher: Launcher,
+) -> None:
+    assert launcher.run("checks").returncode == 0  # build 1001, word check 1002, voice 1003-1005
+    folder = launcher.records() / "verdict-1001"
+    folder.mkdir(parents=True)
+    for job, outcome in (
+        ("1010", "incomplete: the word check did not finish"),
+        ("998", "incomplete: the voice model of flat did not finish"),
+    ):
+        incomplete = {"status": "done", "chosen": None, "outcome": outcome}
+        (folder / f"incomplete-{job}.json").write_text(json.dumps(incomplete), encoding="utf-8")
+    result = launcher.run("status")
+    assert result.returncode == 0, result.stderr
+    assert (
+        "Verdict (step 2): incomplete, verdict job 1010 (incomplete-1010.json); outcome:"
+        " incomplete: the word check did not finish\n"
+    ) in result.stdout
+    assert 'To complete step 2 (docs/wordfree_test.md, section "If a job fails")' in result.stdout
+    for line in (
+        "scripts/slurm/submit.sh wordfree_wordcheck 1001",
+        "scripts/slurm/submit.sh wordfree_voice 1001 <version>",
+        "scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :> wordfree_verdict"
+        " 1001 1002 1003 1004 1005",
+    ):
+        assert f"    {line}\n" in result.stdout
+    assert "Step 3: not submitted\n" in result.stdout
+    # A later verdict job of the launch wrote verdict.json: that is the verdict, and step 2 is
+    # complete.
+    write_verdict(launcher.workspace, "1001", "flat", "flat passes and is chosen")
+    result = launcher.run("status")
+    assert (
+        "Verdict (step 2): done; chosen: flat; outcome: flat passes and is chosen" in result.stdout
+    )
+    assert "To complete" not in result.stdout
+    assert "Step 3: not submitted (bash scripts/wordfree_submit.sh train)" in result.stdout
 
 
 def test_status_before_the_verdict_and_before_step3(launcher: Launcher) -> None:
@@ -926,9 +1222,7 @@ def test_status_needs_no_clean_checkout_and_refuses_without_a_launch(launcher: L
     write_launch(launcher.workspace, "300")
     result = launcher.run("status")
     assert result.returncode == 0, result.stderr
-    assert launcher.calls("sacct") == [
-        ["-j", "300", "-X", "--format=JobID,JobName%24,State,Elapsed"]
-    ]
+    assert launcher.calls("sacct") == [["-j", "300", "-X", SACCT_FORMAT]]
 
 
 # The command line ------------------------------------------------------------------------------
@@ -993,3 +1287,88 @@ def test_each_submitted_job_file_runs_the_agreed_command(job: str) -> None:
     text = (REPO / "scripts" / "slurm" / f"{job}.sbatch").read_text(encoding="utf-8")
     assert text.splitlines()[-1] == JOB_COMMANDS[job]
     assert "set -euo pipefail\nsource scripts/slurm/common.sh\n" in text
+
+
+# The resources of the two job files of step 3 that no other test pins (the brief, section 3).
+# Their 4 CPUs are the 4 threads of encoder_cache.cpu_threads, so that the numeric settings
+# are the ones that the pilot's caches recorded; no #SBATCH line sets an array, which only the
+# launcher sets.
+GPU = {"partition": "gpu", "gres": "gpu:1", "nodes": "1", "ntasks": "1", "cpus-per-task": "4"}
+JOB_RESOURCES = {
+    "wordfree_cache": ({"job-name": "lbw-wf-cache", **GPU, "mem": "32G", "time": "02:00:00"}, ()),
+    "wordfree_train": (
+        {"job-name": "lbw-wf-train", **GPU, "mem": "48G", "time": "02:30:00"},
+        (': "${SLURM_ARRAY_TASK_ID:?submit this job as an array}"',),
+    ),
+}
+
+
+@pytest.mark.parametrize("job", sorted(JOB_RESOURCES))
+def test_the_job_files_of_the_cache_and_the_training_ask_for_their_resources(job: str) -> None:
+    path = REPO / "scripts" / "slurm" / f"{job}.sbatch"
+    text = path.read_text(encoding="utf-8")
+    resources, guards = JOB_RESOURCES[job]
+    options = dict(re.findall(r"^#SBATCH --([a-z-]+)=(\S+)$", text, re.MULTILINE))
+    assert options == resources
+    assert len(re.findall(r"^#SBATCH", text, re.MULTILINE)) == len(resources)
+    data = yaml.safe_load((REPO / "configs" / "pilot" / "data.yaml").read_text(encoding="utf-8"))
+    assert int(options["cpus-per-task"]) == data["encoder_cache"]["cpu_threads"]
+    commands = [line for line in text.splitlines() if line and not line.startswith("#")]
+    assert commands == [
+        "set -euo pipefail",
+        "source scripts/slurm/common.sh",
+        *guards,
+        "nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv",
+        JOB_COMMANDS[job],
+    ]
+    assert text.startswith("#!/usr/bin/env bash\n# Slurm job (GPU")
+    assert "Submitted by scripts/wordfree_submit.sh" in text
+    subprocess.run(["bash", "-n", str(path)], check=True)
+
+
+# The rules page ---------------------------------------------------------------------------------
+
+
+PAGE = REPO / "docs" / "wordfree_test.md"
+
+
+def test_the_rules_page_runs_the_launcher_with_no_pull_before_its_guard() -> None:
+    script = "bash ~/lbw-wordfree/scripts/wordfree_submit.sh"
+    commands = [
+        line for line in PAGE.read_text(encoding="utf-8").splitlines() if line.startswith("ssh ")
+    ]
+    assert commands == [
+        "ssh omni 'bash -lc \"test -d ~/lbw-wordfree || git clone -q -b exp/word-free-clips"
+        " https://github.com/UmairTalib/listening-beyond-the-words.git ~/lbw-wordfree;"
+        f" {script} checks\"'",
+        f"ssh omni 'bash -lc \"{script} train\"'",
+        f"ssh omni 'bash -lc \"{script} status\"'",
+    ]
+
+
+# The arguments of each job after its name, as the launcher passes them (cache: cache or verify).
+JOB_ARGUMENTS = {
+    "wordfree_wordcheck": {1},
+    "wordfree_voice": {2},
+    "wordfree_verdict": {2 + len(VERSIONS)},
+    "wordfree_cache": {2, 3},
+    "wordfree_score": {4},
+    "wordfree_train": {4},
+    "wordfree_analyse": {2},
+}
+
+
+def test_the_rules_page_submits_failed_jobs_again_as_submit_sh_reads_them() -> None:
+    text = PAGE.read_text(encoding="utf-8")
+    section = text[text.index("\n## If a job fails\n") :]
+    lines = [line for line in section.splitlines() if line.startswith("scripts/slurm/submit.sh ")]
+    jobs = []
+    for line in lines:
+        words = re.sub(r"<[^>]*>", "ID", line).split()[1:]  # a placeholder is one word
+        options = [word for word in words if word.startswith("--")]
+        assert words[: len(options)] == options, line  # every option before the job
+        assert all(re.fullmatch(r"--[a-z-]+=\S+", option) for option in options), line
+        job, arguments = words[len(options)], words[len(options) + 1 :]
+        assert len(arguments) in JOB_ARGUMENTS[job], line
+        jobs.append(job)
+    assert set(jobs) == set(JOB_ARGUMENTS)

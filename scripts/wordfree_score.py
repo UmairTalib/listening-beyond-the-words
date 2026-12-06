@@ -20,13 +20,17 @@ So 7 tasks with both rounds and 4 with round 1 only (scripts/wordfree_submit.sh 
 array).
 
 Checks before any score: the verdict chose W under the current settings; the clips of W,
-their cache and its check are this launch's (wordfree_common); the caches of x0 and W hold
-this job's numeric settings (voxtral.set_numerics with encoder_cache.cpu_threads threads, the
-4 CPUs of the job file) and no cache check flagged the language model; each kept run matches
-its pin and counts (followup.pinned_run), and its saved weights match its run.json. A
-flagged part, a z that is not finite or a mismatch on x0 stops the task with counts only;
-nothing is written for that run (docs/wordfree_test.md, step 3, "Checks before any
-reading"), and the task can run again once the cause is fixed.
+their cache and its check are this launch's (wordfree_common; the run.json of the cache and
+of its check say done and name this launch, as the training job checks them); the caches of
+x0 and W hold this job's numeric settings (voxtral.set_numerics with
+encoder_cache.cpu_threads threads, the 4 CPUs of the job file) and no cache check flagged the
+language model; each kept run matches its pin and counts (followup.pinned_run), and its
+saved weights match its run.json. A flagged part, a z that is not finite or a mismatch on x0
+stops the task with counts only; nothing is written for that run (docs/wordfree_test.md,
+step 3, "Checks before any reading"), and the task can run again once the cause is fixed.
+Between two kept runs, the task stops before the next model loads while more than
+training.MAX_LEFT_BYTES stay allocated on the GPU, as train.release_scoring does: two
+scoring models would not fit on one GPU of 16 GB.
 
 Writes, in $LBW_WORKSPACE/derived/wordfree/scores-<build job>/ (wordfree_common.scores_dir):
   zeroshot.parquet, zeroshot.json        the untrained model's scores of W, and their record
@@ -36,9 +40,11 @@ and its data config, derived/wordfree/configs/data-<job>.yaml. A scores file hol
 per segment (zeroshot.SCORE_COLUMNS); its record lists its SHA-256 (scores_sha256), the x0
 check, the watch's flagged parts (watch_flagged) and the z that are not finite (non_finite),
 which the analysis (scripts/wordfree_analyse.py) reads. A pair is written once: a task that
-runs again keeps the pairs that exist and scores the rest. Per-segment scores stay in the
-workspace; the job prints and records aggregate numbers only (counts, gaps, times and
-label-free summaries); a failure line may name a segment.
+runs again keeps the pairs that exist, if their record names its launch, chosen version,
+cache job and check job, and scores the rest; a pair made from other inputs stops the task
+before any model loads. Per-segment scores stay in the workspace; the job prints and records
+aggregate numbers only (counts, gaps, times and label-free summaries); a failure line may
+name a segment.
 
 Submitted by scripts/wordfree_submit.sh (step 3) through scripts/slurm/wordfree_score.sbatch.
 """
@@ -59,6 +65,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
 # Before anything of listening_beyond_words: it puts this checkout's src/ first on sys.path.
 from wordfree_common import (
@@ -70,6 +77,7 @@ from wordfree_common import (
     exploratory_record,
     job_id,
     load_settings,
+    read_done,
     read_verdict,
     scores_dir,
     whole_id,
@@ -97,7 +105,7 @@ from listening_beyond_words.runinfo import (
 )
 from listening_beyond_words.scoring import label_free, score_views, watch_summary
 from listening_beyond_words.settings import Workspace, get_workspace
-from listening_beyond_words.training import ADAPTER_FILE, load_for_scoring
+from listening_beyond_words.training import ADAPTER_FILE, MAX_LEFT_BYTES, load_for_scoring
 from listening_beyond_words.voxtral import (
     LayerWatch,
     answer_token_ids,
@@ -121,6 +129,9 @@ ADAPTER = "adapter"  # a kept run's saved weights, as scripts/train.py names the
 MODELS = REPO / "configs" / "pilot" / "models.yaml"
 EVALUATE = REPO / "configs" / "pilot" / "evaluate.yaml"
 PROGRESS_EVERY = 1000  # clips between two progress lines
+# What a scores record names of the inputs that made it, in its block "exploratory": a pair
+# is kept only if these equal the task's own.
+MADE_FROM = ("launch", "chosen", "cache_job", "verify_job")
 TASK_ID = re.compile(r"[0-9]+")
 USAGE = (
     "usage: wordfree_score.py <build job> <cache job> <verify job> <rounds: 1,2 or 1>, as a"
@@ -271,12 +282,14 @@ def non_finite_count(table: pd.DataFrame) -> int:
 # The files -----------------------------------------------------------------------------------
 
 
-def scored_already(folder: Path, name: str) -> bool:
+def scored_already(folder: Path, name: str, made_from: Mapping[str, str]) -> bool:
     """True if <name>.parquet and its record <name>.json exist and match: the scores are kept.
 
     False if no <name>.parquet exists: a record alone is a write that did not finish, and the
     scores are made again. A <name>.parquet without a record that says done and lists its
     SHA-256 is refused: the analysis could not read it, and this job never overwrites scores.
+    So is a pair whose record (its block "exploratory") names another launch, chosen version,
+    cache job or check job than ``made_from``, the task's own: other inputs made its scores.
     """
     scores = folder / f"{name}.parquet"
     if not scores.exists():
@@ -294,6 +307,18 @@ def scored_already(folder: Path, name: str) -> bool:
         raise StepError(
             f"{name}.parquet exists without a record {name}.json that says done and lists it:"
             " this job never overwrites scores; set the two files aside and run the task again"
+        )
+    made = info.get("exploratory")
+    other = [
+        key for key in MADE_FROM if not isinstance(made, dict) or made.get(key) != made_from[key]
+    ]
+    if other:
+        wanted = ", ".join(f"{key} {made_from[key]}" for key in other)
+        raise StepError(
+            f"{name}.parquet was made from other inputs than this task's: its record"
+            f" {name}.json does not name this task's {wanted}; this job keeps only scores of"
+            " its own launch, version, cache and check, and never overwrites scores; set the"
+            " two files aside and run the task again"
         )
     return True
 
@@ -360,6 +385,11 @@ class Task:
     @property
     def tolerance(self) -> float:
         return self.settings.step3.check_tolerance
+
+    @property
+    def made_from(self) -> dict[str, str]:
+        """The inputs that a scores record of this task names (MADE_FROM of its exploratory)."""
+        return {key: self.info["exploratory"][key] for key in MADE_FROM}
 
     def record(self, **values: Any) -> dict[str, Any]:
         """The fields that every scores record holds, with the given ones first."""
@@ -462,16 +492,29 @@ def start(
     return task
 
 
+def of_launch(workspace: Workspace, build: str, run: str) -> None:
+    """Refuse a run whose run.json does not say done or names another launch than ``build``.
+
+    The training job (wordfree_train.of_launch) checks W's cache and its check the same way.
+    """
+    made = read_done(workspace, run).get("exploratory")
+    if not isinstance(made, dict) or made.get("launch") != build:
+        raise StepError(f"{run} is not a run of the word-free launch {build}")
+
+
 def read_inputs(task: Task) -> None:
     """The pins of W, the data config, the numeric settings and the checked caches of x0 and W.
 
     Raises:
-        StepError: If a pin does not hold, a cache holds other numeric settings than this job,
-            a cache check flagged the language model, or the caches differ in width.
+        StepError: If a pin does not hold, W's cache or its check is not of this launch, a
+            cache holds other numeric settings than this job, a cache check flagged the
+            language model, or the caches differ in width.
     """
     request, workspace, chosen = task.request, task.workspace, task.chosen
     view_pin = built_view_pins(workspace, request.build, [chosen])[chosen]
     cache_pin = built_cache_pin(workspace, chosen, request.cache_job, request.verify_job)
+    for run in (cache_pin["run"], cache_pin["verified_by"]):
+        of_launch(workspace, request.build, run)
     path, config = write_data_config(workspace, task.job, {chosen: view_pin}, {chosen: cache_pin})
     task.config = config
     task.info["exploratory"]["data_config"] = task.relative(path)
@@ -572,13 +615,26 @@ def progress_lines(total: int, clock: float) -> Callable[[int], None]:
     return report
 
 
-def free_memory() -> None:
-    """Give the GPU memory of a model that is no longer used back before the next one loads."""
-    gc.collect()
-    with contextlib.suppress(Exception):
-        import torch
+def free_memory(previous: str) -> None:
+    """Free the GPU memory of the scoring model that scored ``previous``, before the next loads.
 
-        torch.cuda.empty_cache()
+    As train.release_scoring does between two scoring models in one process: the garbage
+    collector runs, PyTorch's cache is emptied, and the task stops while more than
+    training.MAX_LEFT_BYTES stay allocated on the GPU, since two scoring models would not
+    fit on one GPU of 16 GB. Without a GPU only the collector runs.
+    """
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    left = int(torch.cuda.memory_allocated())
+    if left > MAX_LEFT_BYTES:
+        raise StepError(
+            f"{left:,} bytes stay allocated on the GPU after the scoring model of {previous}:"
+            " it was not freed, so the next one does not load; the scores written so far are"
+            " kept, and the task can run again"
+        )
 
 
 # Task 0: the untrained model ---------------------------------------------------------------
@@ -587,7 +643,7 @@ def free_memory() -> None:
 def score_untrained(task: Task, progress: Progress) -> None:
     """Every segment of W scored by the untrained model, after its x0 check."""
     chosen, voxtral = task.chosen, task.voxtral
-    if scored_already(task.out, UNTRAINED):
+    if scored_already(task.out, UNTRAINED, task.made_from):
         task.results["kept"].append(f"{UNTRAINED}.parquet")
         task.save()
         say(f"{UNTRAINED}.parquet: already scored, kept")
@@ -727,7 +783,7 @@ def score_kept_runs(task: Task, arm: str, number: int, progress: Progress) -> No
     waiting = []
     for run in runs:
         name = Path(run.run).name
-        if scored_already(task.out, name):
+        if scored_already(task.out, name, task.made_from):
             task.results["kept"].append(f"{name}.parquet")
             say(f"{name}: already scored, kept")
         else:
@@ -739,10 +795,13 @@ def score_kept_runs(task: Task, arm: str, number: int, progress: Progress) -> No
     snapshot = local_snapshot(task.voxtral, task.workspace.hf_home)
     task.info["inputs"]["voxtral"] = snapshot_record(task.voxtral, snapshot)
     task.save()
+    previous: str | None = None
     for run, adapter_sha256 in waiting:
+        if previous is not None:
+            free_memory(previous)  # the last scoring model leaves the GPU before the next loads
         test = fold_sessions(partitions, number, run.key[2])
         score_run(task, run, adapter_sha256, test, snapshot, progress)
-        free_memory()
+        previous = run.run
 
 
 def score_run(

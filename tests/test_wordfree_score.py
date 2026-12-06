@@ -49,7 +49,7 @@ from listening_beyond_words.followup import Kept
 from listening_beyond_words.runinfo import Failure, Progress, StepError
 from listening_beyond_words.scoring import label_free, watch_summary
 from listening_beyond_words.settings import Workspace
-from listening_beyond_words.training import ADAPTER_FILE
+from listening_beyond_words.training import ADAPTER_FILE, MAX_LEFT_BYTES
 from listening_beyond_words.voxtral import LayerWatch, LoadedModel
 from listening_beyond_words.zeroshot import SCORE_COLUMNS, SCORES
 from wordcheck_fakes import assert_only_aggregates_leave
@@ -127,11 +127,15 @@ class Launch:
     def copy_to(self, folder: Path) -> "Launch":
         return Launch(self.base.copy_to(folder), copy.deepcopy(self.config))
 
-    def segments(self, sessions: Any = None) -> list[str]:
-        """The segments of the caches (all, or those of some participants), sorted."""
-        manifest = pd.read_parquet(
+    def x0_manifest(self) -> pd.DataFrame:
+        """The manifest of x0's cache: every segment with its session."""
+        return pd.read_parquet(
             self.root / self.config["cache_runs"]["x0"]["run"] / "manifest.parquet"
         )
+
+    def segments(self, sessions: Any = None) -> list[str]:
+        """The segments of the caches (all, or those of some participants), sorted."""
+        manifest = self.x0_manifest()
         if sessions is not None:
             manifest = manifest[manifest["session"].isin(set(sessions))]
         return sorted(map(str, manifest["segment"]))
@@ -185,7 +189,21 @@ def make_launch(folder: Path) -> Launch:
             "outputs": {"manifest.parquet": write_parquet(view / "manifest.parquet", clips)},
         },
     )
-    cache = root / "cache" / CHOSEN / f"run-{CACHE_JOB}"
+    write_cache(root, segments, CACHE_JOB, VERIFY_JOB, BUILD)
+    write_verdict(root, CHOSEN)
+    return Launch(base, {**copy.deepcopy(base.config), "encoder_cache": ENCODER_CACHE})
+
+
+def write_cache(
+    root: Path, segments: pd.DataFrame, cache_job: str, verify_job: str, launch: str | None
+) -> None:
+    """W's cache and its check, as the cache and verify jobs of a launch write their run.json;
+    with no launch, as build_caches.py writes them outside the test (no block "exploratory")."""
+
+    def made(step: str) -> dict[str, Any]:
+        return {} if launch is None else {"exploratory": {"step": step, "launch": launch}}
+
+    cache = root / "cache" / CHOSEN / f"run-{cache_job}"
     write_fake_json(
         cache / "run.json",
         {
@@ -198,14 +216,18 @@ def make_launch(folder: Path) -> Launch:
                     cache / "manifest.parquet", cache_manifest(segments)
                 )
             },
+            **made("wordfree_cache"),
         },
     )
     write_fake_json(
-        root / "derived" / "cache_check" / f"run-{VERIFY_JOB}" / "run.json",
-        {"step": "build_caches", "status": "done", "mode": {"name": "verify"}},
+        root / "derived" / "cache_check" / f"run-{verify_job}" / "run.json",
+        {
+            "step": "build_caches",
+            "status": "done",
+            "mode": {"name": "verify"},
+            **made("wordfree_verify"),
+        },
     )
-    write_verdict(root, CHOSEN)
-    return Launch(base, {**copy.deepcopy(base.config), "encoder_cache": ENCODER_CACHE})
 
 
 def write_verdict(root: Path, chosen: str | None) -> None:
@@ -280,6 +302,28 @@ class FakeWatch:
 
 
 @dataclass
+class FakeCuda:
+    """torch.cuda as the job reads it between two models: no GPU, or ``left`` bytes allocated."""
+
+    left: int | None = None  # None: no GPU
+    calls: list[str] = field(default_factory=list)
+
+    def is_available(self) -> bool:
+        return self.left is not None
+
+    def synchronize(self) -> None:
+        self.calls.append("synchronize")
+
+    def empty_cache(self) -> None:
+        self.calls.append("empty_cache")
+
+    def memory_allocated(self) -> int:
+        assert self.left is not None
+        self.calls.append("memory_allocated")
+        return self.left
+
+
+@dataclass
 class StandIn:
     """What needs a GPU or the model, on the synthetic workspace; knobs for the refusals."""
 
@@ -289,6 +333,7 @@ class StandIn:
     x0_shift: float = 0.0  # added to every z on x0
     flag_on: str | None = None  # a view on whose scoring the watch flags a part
     non_finite_on: str | None = None  # a view whose first z is not finite
+    cuda: FakeCuda = field(default_factory=FakeCuda)  # what stays allocated between models
     loads: list[str] = field(default_factory=list)  # "untrained" or a kept run's folder
     scored: list[tuple[str, int]] = field(default_factory=list)  # each call: view and clips
     prompts: set[int] = field(default_factory=set)
@@ -301,6 +346,7 @@ class StandIn:
         monkeypatch.setattr(
             wordfree_common, "read_data_config", lambda: copy.deepcopy(launch.config)
         )
+        monkeypatch.setattr(module, "torch", SimpleNamespace(cuda=self.cuda))
         monkeypatch.setattr(module, "EVALUATE", launch.base.evaluate_path)
         monkeypatch.setattr(module, "check_checkout", lambda settings: copy.deepcopy(GIT))
         monkeypatch.setattr(module, "gpu_facts", lambda: dict(GPU))
@@ -703,24 +749,45 @@ def a_table() -> pd.DataFrame:
     )
 
 
+MADE_FROM = {"launch": BUILD, "chosen": CHOSEN, "cache_job": CACHE_JOB, "verify_job": VERIFY_JOB}
+
+
 def test_nothing_written_is_not_scored(module: ModuleType, tmp_path: Path) -> None:
-    assert not module.scored_already(tmp_path, "zeroshot")
+    assert not module.scored_already(tmp_path, "zeroshot", MADE_FROM)
 
 
 def test_written_pair_is_kept(module: ModuleType, tmp_path: Path) -> None:
-    sha256 = module.write_scores(tmp_path, "zeroshot", a_table(), {"arm": "zeroshot"})
+    made = {"arm": "zeroshot", "exploratory": {"step": "wordfree_score", **MADE_FROM}}
+    sha256 = module.write_scores(tmp_path, "zeroshot", a_table(), made)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["zeroshot.json", "zeroshot.parquet"]
     record = json.loads((tmp_path / "zeroshot.json").read_text(encoding="utf-8"))
-    assert record == {"arm": "zeroshot", "status": "done", "scores_sha256": sha256}
+    assert record == {**made, "status": "done", "scores_sha256": sha256}
     assert sha256_of(tmp_path / "zeroshot.parquet") == sha256
     back = pd.read_parquet(tmp_path / "zeroshot.parquet")
     assert back.equals(a_table())
-    assert module.scored_already(tmp_path, "zeroshot")
+    assert module.scored_already(tmp_path, "zeroshot", MADE_FROM)
+
+
+@pytest.mark.parametrize("key", [*MADE_FROM, None])
+def test_a_pair_made_from_other_inputs_is_refused(
+    module: ModuleType, tmp_path: Path, key: str | None
+) -> None:
+    exploratory: dict[str, Any] = {"step": "wordfree_score", **MADE_FROM}
+    if key is None:
+        exploratory = {}  # a record that names none of its inputs
+    else:
+        exploratory[key] = "6999"
+    module.write_scores(tmp_path, "zeroshot", a_table(), {"exploratory": exploratory})
+    named = list(MADE_FROM) if key is None else [key]
+    wanted = ", ".join(f"{name} {MADE_FROM[name]}" for name in named)
+    with pytest.raises(StepError, match=re.escape(f"does not name this task's {wanted};")):
+        module.scored_already(tmp_path, "zeroshot", MADE_FROM)
+    assert tuple(MADE_FROM) == module.MADE_FROM
 
 
 def test_a_record_alone_is_scored_again(module: ModuleType, tmp_path: Path) -> None:
     (tmp_path / "zeroshot.json").write_text('{"status": "done"}', encoding="utf-8")
-    assert not module.scored_already(tmp_path, "zeroshot")
+    assert not module.scored_already(tmp_path, "zeroshot", MADE_FROM)
 
 
 @pytest.mark.parametrize(
@@ -742,7 +809,7 @@ def test_scores_without_a_matching_record_are_refused(
         text = record.replace("SHA", sha256_of(tmp_path / "zeroshot.parquet"))
         (tmp_path / "zeroshot.json").write_text(text, encoding="utf-8")
     with pytest.raises(StepError, match="never overwrites scores"):
-        module.scored_already(tmp_path, "zeroshot")
+        module.scored_already(tmp_path, "zeroshot", MADE_FROM)
 
 
 # The untrained model (task 0) ---------------------------------------------------------------------
@@ -881,6 +948,26 @@ def test_half_written_scores_are_refused(launch: Launch) -> None:
     assert written(launch) == ["zeroshot.parquet"]
 
 
+def another_cache(launch: Launch) -> tuple[str, ...]:
+    """A second cache of W and its check of the launch, and the arguments of a task on them."""
+    write_cache(launch.root, launch.x0_manifest(), "5004", "5005", BUILD)
+    return (BUILD, "5004", "5005", "1,2")
+
+
+@pytest.mark.parametrize("task", [0, 1])
+def test_scores_made_from_another_cache_are_refused_when_the_task_runs_again(
+    launch: Launch, task: int
+) -> None:
+    first = run_job(launch, task)
+    assert first.ended == "done", first.streams
+    before = {name: sha256_of(launch.out / name) for name in written(launch)}
+    again = run_job(launch, task, args=another_cache(launch), job="5101")
+    assert again.failed_with("does not name this task's cache_job 5004, verify_job 5005;")
+    assert again.stand_in.loads == []
+    assert {name: sha256_of(launch.out / name) for name in written(launch)} == before
+    assert again.info["status"] == "failed"
+
+
 # The pilot's kept runs (tasks from 1) -------------------------------------------------------------
 
 
@@ -1014,6 +1101,49 @@ def test_a_kept_run_flagged_on_the_chosen_version_writes_nothing(launch: Launch)
     assert written(launch) == []
 
 
+@dataclass
+class DropsOne(StandIn):
+    """A stand-in whose scores of the chosen version lack their last segment."""
+
+    def score_views(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        table = super().score_views(*args, **kwargs)
+        return table.iloc[:-1] if set(table["view"]) == {CHOSEN} else table
+
+
+@pytest.mark.parametrize(
+    ("task", "words"),
+    [(0, "do not hold every segment once"), (1, "do not hold exactly its test fold")],
+)
+def test_scores_of_the_chosen_version_without_a_segment_write_nothing(
+    launch: Launch, task: int, words: str
+) -> None:
+    ended = run_job(launch, task, stand_in=DropsOne(launch))
+    assert ended.failed_with(words)
+    assert written(launch) == []
+
+
+def test_a_scoring_model_left_on_the_gpu_stops_the_next_load(launch: Launch) -> None:
+    stand_in = StandIn(launch, cuda=FakeCuda(left=MAX_LEFT_BYTES + 1))
+    ended = run_job(launch, 1, stand_in=stand_in)
+    first = run_of(launch, ("b0", 1, 1))
+    assert ended.failed_with(
+        f"{MAX_LEFT_BYTES + 1:,} bytes stay allocated on the GPU after the scoring model of {first}"
+    )
+    assert ended.stand_in.loads == [first]  # the next model never loads
+    name = Path(first).name
+    assert written(launch) == [f"{name}.json", f"{name}.parquet"]  # kept for the next run
+    assert ended.stand_in.cuda.calls == ["synchronize", "empty_cache", "memory_allocated"]
+    assert ended.info["results"]["scored"] == [f"{name}.parquet"]
+
+
+def test_at_most_the_bound_left_on_the_gpu_lets_each_next_model_load(launch: Launch) -> None:
+    ended = run_job(launch, 1, stand_in=StandIn(launch, cuda=FakeCuda(left=MAX_LEFT_BYTES)))
+    assert ended.ended == "done", ended.streams
+    assert len(ended.stand_in.loads) == 5
+    # Checked before each load but the first, as train.release_scoring checks between epochs.
+    assert ended.stand_in.cuda.calls == ["synchronize", "empty_cache", "memory_allocated"] * 4
+
+
 def test_saved_weights_that_changed_are_refused_before_any_model(launch: Launch) -> None:
     launch.adapter(("b0", 1, 3)).write_bytes(b"other weights")
     ended = run_job(launch, 1)
@@ -1066,6 +1196,24 @@ def test_a_wrong_request_is_refused(
 ) -> None:
     ended = run_job(launch, task, args=args)
     assert ended.failed_with(words), ended.streams
+    assert ended.stand_in.loads == []
+    assert written(launch) == []
+
+
+@pytest.mark.parametrize(
+    ("which", "launch_of"),
+    [("cache", "4999"), ("check", "4999"), ("cache", None), ("check", None)],
+)
+def test_a_cache_or_check_of_another_launch_stops_the_job(
+    launch: Launch, which: str, launch_of: str | None
+) -> None:
+    """As the training job: W's cache and its check must name this launch, not another or none
+    (a cache that build_caches.py made outside the test names none)."""
+    cache_job, verify_job = ("5004", VERIFY_JOB) if which == "cache" else (CACHE_JOB, "5005")
+    write_cache(launch.root, launch.x0_manifest(), "5004", "5005", launch_of)
+    run = f"cache/{CHOSEN}/run-5004" if which == "cache" else "derived/cache_check/run-5005"
+    ended = run_job(launch, 0, args=(BUILD, cache_job, verify_job, "1,2"))
+    assert ended.failed_with(f"{run} is not a run of the word-free launch {BUILD}")
     assert ended.stand_in.loads == []
     assert written(launch) == []
 
@@ -1140,6 +1288,7 @@ CALLS: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     ("get_workspace", (), ()),
     ("built_view_pins", ("workspace", "build_job", "versions"), ()),
     ("built_cache_pin", ("workspace", "version", "cache_job", "verify_job"), ()),
+    ("read_done", ("workspace", "run"), ()),
     ("write_data_config", ("workspace", "job", "view_runs", "cache_runs"), ()),
     ("read_verdict", ("workspace", "build_job", "settings"), ()),
     ("exploratory_record", ("step", "git", "launch", "settings"), ("chosen", "task", "rounds")),
@@ -1204,6 +1353,10 @@ def test_constants_that_the_job_shares(module: ModuleType) -> None:
     assert SETTINGS.step3.scored_pilot_arms == module.ARMS
     assert module.ROUNDS["1,2"] == SETTINGS.step3.rounds
     assert module.scores_dir is wordfree_common.scores_dir
+    # The bound between two scoring models is the one train.release_scoring reads.
+    assert module.MAX_LEFT_BYTES == MAX_LEFT_BYTES
+    assert re.search(r"^    MAX_LEFT_BYTES,$", train, re.MULTILINE)  # imported from training
+    assert "left > MAX_LEFT_BYTES" in train
 
 
 def test_summaries_hold_what_the_job_reads() -> None:

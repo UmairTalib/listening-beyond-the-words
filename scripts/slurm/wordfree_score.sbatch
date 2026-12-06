@@ -8,12 +8,16 @@
 # $LBW_WORKSPACE/derived/wordfree/scores-<build job>/ and stay there; the job prints
 # aggregate numbers only. The 4 CPUs are those of the cache jobs (encoder_cache.cpu_threads),
 # so that the numeric settings are the caches' own. Estimate: task 0 about 20 min, each other
-# task about 20 min (five models loaded, about 1,200 clips); the limit leaves room.
+# task about 20 to 30 min (five models loaded, about 1,200 clips), about 2.5 GPU-hours in all;
+# the limit leaves room.
 #
 # Submitted by scripts/wordfree_submit.sh (step 3) once the cache of W and its check have
-# finished, as an array of 7 tasks with both rounds or 4 with round 1 only:
+# finished, as an array of 7 tasks with both rounds or 4 with round 1 only; the training
+# array waits for it to end:
 #   scripts/slurm/submit.sh --array=0-6 --dependency=afterok:<verify job> wordfree_score \
 #     <build job> <cache job> <verify job> 1,2
+# A failed task goes again alone, with --array=<task> and the same arguments; it keeps the
+# runs scored already (docs/wordfree_test.md, "If a job fails").
 #
 #SBATCH --job-name=lbw-wf-score
 #SBATCH --partition=gpu

@@ -16,17 +16,24 @@ scripts/wordfree_submit.sh submits each command as a Slurm job:
 The pilot's two jobs run unchanged, with their own guards, but for what this script sets
 before they start: the data config that they read, written for the job
 (derived/wordfree/configs/data-<job>.yaml: the pilot's data.yaml with the versions' pins
-added); the block ``exploratory`` in their run.json; and, for the voice model, the version
-that it measures in place of x0, its own folder and step, the branch's state in place of
-the release guard (the branch has no release tag), and no band and no reading, which the
+added); the block ``exploratory`` in their run.json, which also records the version of the
+code that the environment holds beside the branch's own (a line warns if they differ); and,
+for the voice model, the version that it measures in place of x0, its own folder and step,
+the branch's state in place of the release guard (the branch has no release tag), this
+test's way back when its time guard stops it, and no band and no reading, which the
 follow-up page fixes for x0 only. The bar of step 2 on the voice model's rows is recorded
 in its run.json (results.reading.wordfree_voice) as exact fractions. Outputs:
   derived/wordcheck/run-<job>/                       the word check (its own layout)
   derived/wordfree/voice_model_<version>/run-<job>/  the voice model on one version
-  derived/wordfree/verdict-<build>/                  verdict.json, verdict.csv and run.json
+  derived/wordfree/verdict-<build>/                  verdict.json, once every input is done;
+                                                     else incomplete-<job>.json; and each
+                                                     verdict job's run-<job>/ (run.json and
+                                                     verdict.csv)
 Every job prints aggregate numbers only. The verdict ends 0 when no version passes, and
-when an input is missing or failed (then it is "incomplete"); it fails only on its own
-faults, such as a word check whose own verdicts disagree with the bars of the settings.
+when an input is missing or failed: then the verdict is "incomplete" and says how to finish
+it (docs/wordfree_test.md, section "If a job fails"), and a later verdict job of the launch
+may write verdict.json. It fails only on its own faults, such as a word check whose own
+verdicts disagree with the bars of the settings.
 """
 
 import contextlib
@@ -36,6 +43,7 @@ import os
 import re
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -46,6 +54,7 @@ from typing import Any
 import pandas as pd
 from wordfree_common import (
     NOTE,
+    REPO,
     Settings,
     built_view_pins,
     check_checkout,
@@ -66,6 +75,7 @@ from listening_beyond_words.reports import write_table
 from listening_beyond_words.runinfo import (
     Progress,
     StepError,
+    installed_version,
     quiet_unraisable,
     record_failure,
     sha256_file,
@@ -80,12 +90,18 @@ VOICE_STEP = "wordfree_voice_model"  # the voice model's step, in its run.json a
 VERDICT_STEP = "wordfree_verdict"
 CHECK_VIEWS_STEP = "check_views"  # the word check's own step (scripts/check_views.py, STEP)
 VIEWS_MODE = "views"  # the word check's mode of named views (scripts/check_views.py, VIEWS)
-VERDICT_FILE = "verdict.json"
+VERDICT_FILE = "verdict.json"  # the complete verdict, once per launch
+INCOMPLETE_FILE = "incomplete-{job}.json"  # a verdict that misses an input, one per verdict job
 TABLE = "verdict.csv"
 NOT_READ = "not read: exploratory, on {version}"
 NO_READING = "no reading: the page fixes its reading for x0 only"
 NOT_AVAILABLE = "not available"
 STEP3 = "bash scripts/wordfree_submit.sh train"
+IF_A_JOB_FAILS = 'docs/wordfree_test.md, section "If a job fails"'
+# The voice model's time guard ends its reason with this, then gives the pilot's advice.
+STOPS_NOW = ": the job stops now"
+TOO_LITTLE_TIME = "the voice model's time guard leaves too little time"  # if it says no reason
+LONGER_LIMIT = "--partition=medium --time=20:00:00"  # the pilot's voice model's longer limit
 USAGE = (
     "usage: wordfree_checks.py wordcheck <build job> | voice <build job> <version> | verdict"
     " <build job> <word-check job> <voice job of each version, in the settings' order>"
@@ -113,6 +129,26 @@ def marked_start(
     return start
 
 
+def code_versions() -> dict[str, str]:
+    """The version of the code that the environment holds, and this branch's (pyproject.toml).
+
+    The jobs run this checkout's code (wordfree_common puts its src/ first), in the
+    environment of the main clone, which may be built again at another release while the
+    test runs; the packages around the code are then that release's. A line warns of it, and
+    the block ``exploratory`` records both versions; nothing is refused.
+    """
+    with (REPO / "pyproject.toml").open("rb") as handle:
+        branch = str(tomllib.load(handle)["project"]["version"])
+    installed = installed_version()
+    if installed != branch:
+        print(
+            f"warning: the environment holds version {installed} of the code, not this branch's"
+            f" {branch} (pyproject.toml): the code runs from this checkout, but the packages"
+            " around it are those of the environment"
+        )
+    return {"installed": installed, "branch": branch}
+
+
 # The word check -------------------------------------------------------------------------------
 
 
@@ -131,9 +167,16 @@ def prepare_word_check(
     """
     names = list(settings.names)
     pins = built_view_pins(workspace, build, names)
+    package = code_versions()
     path, _ = write_data_config(workspace, job, pins)
     record = exploratory_record(
-        WORDCHECK_STEP, git, build, settings, versions=names, data_config=relative(workspace, path)
+        WORDCHECK_STEP,
+        git,
+        build,
+        settings,
+        versions=names,
+        data_config=relative(workspace, path),
+        package=package,
     )
     line = f"word-free test, launch {build}: the word check of {', '.join(names)}; {NOTE}"
     module.CONFIG = path
@@ -223,6 +266,33 @@ def branch_guard(checkout: Mapping[str, Any]) -> Callable[[Mapping[str, Any], st
     return release_guard
 
 
+def time_guard(
+    original: Callable[[Any, int, int, float], None], build: str, version: str
+) -> Callable[[Any, int, int, float], None]:
+    """The voice model's time guard, with this test's way back when it stops the job.
+
+    Its own advice runs the pilot's voice model on x0 again. Here the version's voice job
+    goes again with a longer limit, then a new verdict job with its new ID
+    (docs/wordfree_test.md, section "If a job fails").
+    """
+
+    def check_time(job: Any, done: int, total: int, clip_seconds: float) -> None:
+        reason = None
+        try:
+            original(job, done, total, clip_seconds)
+        except StepError as error:  # its reason is kept, its advice replaced
+            head, stops, _ = str(error).partition(STOPS_NOW)
+            reason = head if stops and head else TOO_LITTLE_TIME
+        if reason is not None:  # raised here, so that nothing chains to the guard's error
+            raise StepError(
+                f"{reason}{STOPS_NOW}. Submit this version's voice job again with a longer"
+                f" limit, then a new verdict job with its new ID ({IF_A_JOB_FAILS}):"
+                f" scripts/slurm/submit.sh {LONGER_LIMIT} wordfree_voice {build} {version}"
+            )
+
+    return check_time
+
+
 def prepare_voice_model(
     module: ModuleType,
     workspace: Workspace,
@@ -234,9 +304,16 @@ def prepare_voice_model(
 ) -> Path:
     """Set scripts/fit_voice_model.py on one version of a build; return the data config it reads."""
     pins = built_view_pins(workspace, build, [version])
+    package = code_versions()
     path, _ = write_data_config(workspace, job, pins)
     record = exploratory_record(
-        VOICE_STEP, git, build, settings, version=version, data_config=relative(workspace, path)
+        VOICE_STEP,
+        git,
+        build,
+        settings,
+        version=version,
+        data_config=relative(workspace, path),
+        package=package,
     )
     line = f"word-free test, launch {build}: the voice model on {version}; {NOTE}"
     module.CONFIG = path
@@ -244,6 +321,7 @@ def prepare_voice_model(
     module.FOLDER = voice_folder(version)
     module.STEP = VOICE_STEP
     module.release_guard = branch_guard(git)
+    module.check_time = time_guard(module.check_time, build, version)
     module.start = marked_start(module.start, record, line)
     module.read_rows = voice_reading(module.read_rows, tuple(module.READ), version, settings)
     sys.argv = ["fit_voice_model.py"]
@@ -453,12 +531,17 @@ def voice_numbers(
 
 @dataclass
 class Step2:
-    """The verdict: what was read, each version's numbers and bars, the choice and the outcome."""
+    """The verdict: what was read, each version's numbers and bars, the choice and the outcome.
+
+    ``complete`` is False when an input is missing or did not finish: the verdict is then
+    incomplete, and chooses nothing.
+    """
 
     inputs: dict[str, Any]
     versions: dict[str, dict[str, Any]]
     chosen: str | None
     outcome: str
+    complete: bool
 
 
 def judge_version(
@@ -560,7 +643,7 @@ def judge_step2(
         name: judge_version(name, words.get(name), voices.get(name), settings) for name in names
     }
     if reasons:
-        return Step2(inputs, versions, None, "incomplete: " + "; ".join(reasons))
+        return Step2(inputs, versions, None, "incomplete: " + "; ".join(reasons), complete=False)
     passing = [name for name in names if versions[name]["passes"]]
     chosen: str | None = None
     for name in passing:  # in the settings' order: a tie goes to the earlier version
@@ -576,7 +659,7 @@ def judge_step2(
             f" ({', '.join(passing)}), and {chosen} has the highest voice mean,"
             f" {float(voices[chosen].best):.4f}"
         )
-    return Step2(inputs, versions, chosen, outcome)
+    return Step2(inputs, versions, chosen, outcome, complete=True)
 
 
 # The verdict: writing -----------------------------------------------------------------------------
@@ -648,8 +731,52 @@ def print_verdict(
     print(f"outcome: {step2.outcome}")
     if step2.chosen is not None:
         print(f"step 3 runs on {step2.chosen}: {STEP3} --launch {build}")
-    else:
+    elif step2.complete:
         print("step 3 does not run")
+    else:
+        print("step 3 does not run yet: the verdict is incomplete")
+        for line in recovery(step2, settings, build, checked, voice_jobs):
+            print(line)
+
+
+def recovery(
+    step2: Step2, settings: Settings, build: str, checked: str, voice_jobs: Mapping[str, str]
+) -> list[str]:
+    """How an incomplete verdict is finished, by hand (docs/wordfree_test.md, "If a job fails").
+
+    Each job of step 2 that did not finish is submitted again with the same job file and
+    arguments, then a new verdict job with the new IDs. Clips that did not finish need a
+    new launch: the build job's ID names every output of the launch.
+    """
+    inputs = step2.inputs
+    unbuilt = [name for name in settings.names if inputs["builds"][name]["status"] != "done"]
+    if unbuilt:
+        return [
+            f"the clips of {', '.join(unbuilt)} did not finish, so no job of launch {build} can"
+            f" read them: launch steps 1 and 2 again, bash scripts/wordfree_submit.sh checks"
+            f" ({IF_A_JOB_FAILS})"
+        ]
+    again: list[str] = []
+    word = checked
+    if inputs["word_check"]["status"] != "done":
+        again.append(f"scripts/slurm/submit.sh wordfree_wordcheck {build}")
+        word = "<new word-check job>"
+    voices: list[str] = []
+    for name in settings.names:
+        if inputs["voice"][name]["status"] == "done":
+            voices.append(voice_jobs[name])
+        else:
+            again.append(f"scripts/slurm/submit.sh wordfree_voice {build} {name}")
+            voices.append(f"<new voice job of {name}>")
+    return [
+        f"to finish it ({IF_A_JOB_FAILS}): submit each job that did not finish again, with the"
+        " same job file and arguments (a voice job that its time guard stopped also gets"
+        f" {LONGER_LIMIT}); each gets a new ID:",
+        *(f"  {line}" for line in again),
+        "then a new verdict job, with the new IDs in place of the old ones:",
+        "  scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :>"
+        f" wordfree_verdict {build} {word} {' '.join(voices)}",
+    ]
 
 
 def write_verdict(
@@ -662,17 +789,30 @@ def write_verdict(
     job: str,
     progress: Progress,
 ) -> Step2:
-    """Judge step 2 and write derived/wordfree/verdict-<build>/, once per launch."""
+    """Judge step 2 and write its verdict in derived/wordfree/verdict-<build>/.
+
+    Each verdict job keeps its run.json and its verdict.csv in its own run-<job>/ there. A
+    complete verdict, with a chosen version or none, is verdict.json, written once per
+    launch: a verdict job refuses if it exists. A verdict that misses an input (missing or
+    not finished) is incomplete-<job>.json, with the same fields, so that a later verdict
+    job of the launch, after the job that failed ran again, may still write verdict.json.
+    """
     clock = time.monotonic()
     folder = verdict_dir(workspace, build)
+    final = folder / VERDICT_FILE
+    if final.exists():
+        raise StepError(
+            f"the verdict of launch {build} exists already ({relative(workspace, final)}): a"
+            " verdict is written once"
+        )
+    run_dir = folder / f"run-{job}"
     try:
-        folder.mkdir(parents=True)
+        run_dir.mkdir(parents=True)
     except FileExistsError:
         raise StepError(
-            f"the verdict of launch {build} exists already ({relative(workspace, folder)}): a"
-            " verdict is written once"
+            f"verdict job {job} has written {relative(workspace, run_dir)} already"
         ) from None
-    progress.run_dir = folder
+    progress.run_dir = run_dir
     block = exploratory_record(
         VERDICT_STEP, git, build, settings, word_check_job=checked, voice_jobs=dict(voice_jobs)
     )
@@ -688,12 +828,18 @@ def write_verdict(
         "inputs": {},
     }
     progress.info = info
-    write_json(folder / "run.json", info)
+    write_json(run_dir / "run.json", info)
     step2 = judge_step2(workspace, settings, build, checked, voice_jobs)
     info["inputs"] = step2.inputs
-    outputs = {TABLE: write_table(verdict_table(step2, settings), folder / TABLE)}
+    outputs = {TABLE: write_table(verdict_table(step2, settings), run_dir / TABLE)}
+    path = final if step2.complete else folder / INCOMPLETE_FILE.format(job=job)
+    if path.exists():  # a verdict job of this launch wrote it while this one ran
+        raise StepError(
+            f"the verdict of launch {build} exists already ({relative(workspace, path)}): a"
+            " verdict is written once"
+        )
     write_json(
-        folder / VERDICT_FILE,
+        path,
         {
             "status": "done",
             "step": VERDICT_STEP,
@@ -708,18 +854,19 @@ def write_verdict(
             "finished_utc": utc_now(),
         },
     )
-    outputs[VERDICT_FILE] = sha256_file(folder / VERDICT_FILE)
     info.update(
         status="done",
         finished_utc=utc_now(),
         minutes=round((time.monotonic() - clock) / 60, 2),
         chosen=step2.chosen,
         outcome=step2.outcome,
+        complete=step2.complete,
+        verdict={"file": relative(workspace, path), "sha256": sha256_file(path)},
         outputs=outputs,
     )
-    write_json(folder / "run.json", info)
+    write_json(run_dir / "run.json", info)
     print_verdict(step2, settings, build, checked, voice_jobs)
-    print(f"verdict: {relative(workspace, folder / VERDICT_FILE)}")
+    print(f"verdict: {relative(workspace, path)}")
     return step2
 
 

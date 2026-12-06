@@ -21,6 +21,8 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -79,6 +81,14 @@ SOURCES = {"shuf": "rev", "shufl": "x2", "flat": "rev"}
 RULES = Rules.from_config(wordfree_common.read_data_config())
 HIDDEN = (0.9431, 0.9876, 0.5127, 0.4871)  # WER whisper, WER wav2vec2, leakage whisper, wav2vec2
 HEARD = (0.1502, 0.2213, 0.8314, 0.7902)
+with (REPO / "pyproject.toml").open("rb") as _pyproject:
+    BRANCH_VERSION = tomllib.load(_pyproject)["project"]["version"]  # this branch's version
+OTHER_VERSION = "0.1.5"  # an environment built at another release than the branch's
+WARNING = (
+    f"warning: the environment holds version {OTHER_VERSION} of the code, not this branch's"
+    f" {BRANCH_VERSION} (pyproject.toml): the code runs from this checkout, but the packages"
+    " around it are those of the environment"
+)
 
 
 @contextlib.contextmanager
@@ -179,11 +189,13 @@ def test_the_voice_model_has_what_the_wrapper_sets_and_wraps(voice_model: Module
     assert list(inspect.signature(voice_model.start).parameters) == ["state"]
     assert list(inspect.signature(voice_model.read_rows).parameters) == ["job", "rows"]
     assert list(inspect.signature(voice_model.main).parameters) == []
+    time_guard = ["job", "done", "total", "clip_seconds"]
+    assert list(inspect.signature(voice_model.check_time).parameters) == time_guard
     assert {"info", "run_dir", "settings"} <= {f.name for f in dataclasses.fields(voice_model.Job)}
     # Every global that the wrapper sets is looked up by name where it is used.
     assert {"CONFIG", "FOLDER", "STEP", "release_guard"} <= set(voice_model.start.__code__.co_names)
     assert "VIEW" in voice_model.read_pins.__code__.co_names
-    assert "VIEW" in voice_model.measure_clips.__code__.co_names
+    assert {"VIEW", "check_time"} <= set(voice_model.measure_clips.__code__.co_names)
     assert {"start", "read_rows"} <= set(voice_model.voice_model_job.__code__.co_names)
     assert "voice_model_job" in voice_model.main.__code__.co_names
     # The two rows of step 2 are rows that the job fits, by these names; one is read by it.
@@ -259,13 +271,14 @@ def word_run(tmp_path_factory: pytest.TempPathFactory) -> WordRun:
         module = load_script("check_views")
         patch_job(module, workspace, monkeypatch, ears)
         monkeypatch.setattr(wordfree_common, "read_data_config", config_reader(workspace.config))
+        monkeypatch.setattr(wordfree_checks, "installed_version", lambda: BRANCH_VERSION)
         monkeypatch.setenv("SLURM_JOB_ID", WORD_JOB)
         monkeypatch.setattr(sys, "argv", list(sys.argv))
-        config = wordfree_checks.prepare_word_check(
-            module, Workspace(workspace.root), SETTINGS, GIT, BUILD, WORD_JOB
-        )
-        argv = list(sys.argv)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            config = wordfree_checks.prepare_word_check(
+                module, Workspace(workspace.root), SETTINGS, GIT, BUILD, WORD_JOB
+            )
+            argv = list(sys.argv)
             module.main()
     return WordRun(workspace, ears, config, argv, pins, out.getvalue(), err.getvalue())
 
@@ -281,8 +294,15 @@ def test_the_word_check_runs_check_views_on_the_versions_and_records_the_launch(
     relative = f"derived/wordfree/configs/data-{WORD_JOB}.yaml"
     assert word_run.config == word_run.workspace.root / relative
     assert info["exploratory"] == exploratory_record(
-        WORDCHECK_STEP, GIT, BUILD, SETTINGS, versions=list(NAMES), data_config=relative
+        WORDCHECK_STEP,
+        GIT,
+        BUILD,
+        SETTINGS,
+        versions=list(NAMES),
+        data_config=relative,
+        package={"installed": BRANCH_VERSION, "branch": BRANCH_VERSION},
     )
+    assert "warning" not in word_run.out  # the environment holds the branch's version
     assert info["config"] == {"file": str(word_run.config), "sha256": sha256_file(word_run.config)}
     assert info["inputs"]["views"] == {
         name: {"file": pin["run"], "sha256": pin["sha256"]} for name, pin in word_run.pins.items()
@@ -358,6 +378,7 @@ class VoiceRun:
     out: str
     err: str
     ended: str
+    check_time: Callable[[Any, int, int, float], None]  # the time guard that the job ran with
 
     @property
     def run(self) -> Path:
@@ -370,7 +391,11 @@ class VoiceRun:
 
 @pytest.fixture(scope="module")
 def voice_run(tmp_path_factory: pytest.TempPathFactory) -> VoiceRun:
-    """The wrapper on one version, a copy of the synthetic workspace's x0 clips."""
+    """The wrapper on one version, a copy of the synthetic workspace's x0 clips.
+
+    The environment holds another version of the code than the branch: a line warns of it,
+    and the job runs.
+    """
     workspace = make_voice_workspace(tmp_path_factory.mktemp("voice"))
     pins = make_versions(workspace.root, {"shuf": "x0"})
     smile = workspace.smile()
@@ -390,7 +415,8 @@ def voice_run(tmp_path_factory: pytest.TempPathFactory) -> VoiceRun:
         monkeypatch.setattr(module, "SETTINGS", workspace.settings_path)
         monkeypatch.setattr(module, "MODELS", REPO / "configs" / "pilot" / "models_followup.yaml")
         monkeypatch.setattr(module, "git_state", lambda: dict(checkout))
-        monkeypatch.setattr(module, "installed_version", lambda: "0.1.6")
+        monkeypatch.setattr(module, "installed_version", lambda: OTHER_VERSION)
+        monkeypatch.setattr(wordfree_checks, "installed_version", lambda: OTHER_VERSION)
         monkeypatch.setattr(module, "stop_on_sigterm", lambda: None)
         monkeypatch.setattr(module, "Smile", SimpleNamespace(load=lambda: smile))
         monkeypatch.setattr(module, "set_threads", lambda threads: threads)
@@ -403,17 +429,25 @@ def voice_run(tmp_path_factory: pytest.TempPathFactory) -> VoiceRun:
         monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
         monkeypatch.delenv("LBW_TIME_LIMIT", raising=False)
         monkeypatch.setattr(sys, "argv", ["wordfree_checks.py", "voice", BUILD, "shuf"])
-        config = wordfree_checks.prepare_voice_model(
-            module, Workspace(workspace.root), SETTINGS, GIT, BUILD, VOICE_JOBS["shuf"], "shuf"
-        )
-        argv = list(sys.argv)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            config = wordfree_checks.prepare_voice_model(
+                module, Workspace(workspace.root), SETTINGS, GIT, BUILD, VOICE_JOBS["shuf"], "shuf"
+            )
+            argv = list(sys.argv)
             try:
                 module.main()
             except SystemExit:
                 ended = "failed"
     return VoiceRun(
-        workspace, config, argv, pins["shuf"], read_from, out.getvalue(), err.getvalue(), ended
+        workspace,
+        config,
+        argv,
+        pins["shuf"],
+        read_from,
+        out.getvalue(),
+        err.getvalue(),
+        ended,
+        module.check_time,
     )
 
 
@@ -429,8 +463,17 @@ def test_the_voice_model_runs_on_the_version_from_the_branch(voice_run: VoiceRun
     assert voice_run.config == voice_run.workspace.root / relative
     assert info["data_config"]["file"] == str(voice_run.config)
     assert info["exploratory"] == exploratory_record(
-        VOICE_STEP, GIT, BUILD, SETTINGS, version="shuf", data_config=relative
+        VOICE_STEP,
+        GIT,
+        BUILD,
+        SETTINGS,
+        version="shuf",
+        data_config=relative,
+        package={"installed": OTHER_VERSION, "branch": BRANCH_VERSION},
     )
+    # Another version of the code in the environment is warned of and recorded, not refused.
+    assert voice_run.out.startswith(f"{WARNING}\n")
+    assert info["installed_version"] == OTHER_VERSION
     assert info["inputs"]["clips"] == {"shuf": voice_run.pin}
     folder = (voice_run.workspace.root / voice_run.pin["run"]).resolve()
     assert set(voice_run.read_from) == {folder}  # every clip measured is the version's
@@ -541,6 +584,39 @@ def test_the_release_guard_gives_the_branchs_state_for_the_checkout_it_checked()
         guard({**GIT, "commit": "d" * 40}, "0.1.6", "the voice model", "a rule")
 
 
+def test_the_time_guard_sends_the_versions_voice_job_again_never_the_pilots(
+    voice_run: VoiceRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job = SimpleNamespace(started=time.monotonic() - 300 * 60)  # 300 min into the job
+    monkeypatch.setenv("LBW_TIME_LIMIT", "20:00:00")
+    voice_run.check_time(job, 500, 1000, 300 * 60)  # the clips end at about 600 min: room left
+    assert "of 1,000 measured after 300 min" in capsys.readouterr().out
+    monkeypatch.setenv("LBW_TIME_LIMIT", "6:00:00")
+    with pytest.raises(StepError) as stopped:
+        voice_run.check_time(job, 500, 1000, 300 * 60)
+    message = str(stopped.value)
+    assert re.fullmatch(
+        r"at this pace the clips end at about 60\d min, which leaves less than 20 min for the"
+        r" fits before the job's limit of 360 min: the job stops now\. Submit this version's"
+        r" voice job again with a longer limit, then a new verdict job with its new ID"
+        r' \(docs/wordfree_test\.md, section "If a job fails"\): scripts/slurm/submit\.sh'
+        r" --partition=medium --time=20:00:00 wordfree_voice 880 shuf",
+        message,
+    )
+    assert "fit_voice_model" not in message
+    assert stopped.value.__context__ is None  # nothing chains to the guard's own error
+
+
+@pytest.mark.parametrize("installed", [BRANCH_VERSION, OTHER_VERSION])
+def test_the_environments_version_of_the_code_is_recorded_and_another_only_warned_of(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], installed: str
+) -> None:
+    monkeypatch.setattr(wordfree_checks, "installed_version", lambda: installed)
+    assert wordfree_checks.code_versions() == {"installed": installed, "branch": BRANCH_VERSION}
+    expected = "" if installed == BRANCH_VERSION else f"{WARNING}\n"
+    assert capsys.readouterr().out == expected
+
+
 # The verdict -------------------------------------------------------------------------------------
 
 
@@ -644,8 +720,10 @@ def write_word_check(root: Path, info: Mapping[str, Any]) -> None:
     write_json(folder / "run.json", dict(info))
 
 
-def write_voice(root: Path, name: str, info: Mapping[str, Any]) -> None:
-    folder = root / "derived" / "wordfree" / f"voice_model_{name}" / f"run-{VOICE_JOBS[name]}"
+def write_voice(root: Path, name: str, info: Mapping[str, Any], job: str | None = None) -> None:
+    """A voice run of the launch; ``job`` for one submitted again by hand."""
+    run = f"run-{job or VOICE_JOBS[name]}"
+    folder = root / "derived" / "wordfree" / f"voice_model_{name}" / run
     folder.mkdir(parents=True)
     write_json(folder / "run.json", dict(info))
 
@@ -670,25 +748,39 @@ class Verdict:
     code: int
     out: str
     err: str
-    folder: Path
+    folder: Path  # derived/wordfree/verdict-<build>/
+    job: str
 
     @property
     def verdict(self) -> dict[str, Any]:
+        """The complete verdict, which step 3 reads."""
         return json.loads((self.folder / "verdict.json").read_text(encoding="utf-8"))
 
     @property
+    def incomplete(self) -> dict[str, Any]:
+        """This job's incomplete verdict."""
+        path = self.folder / f"incomplete-{self.job}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    @property
+    def run_dir(self) -> Path:
+        return self.folder / f"run-{self.job}"
+
+    @property
     def run(self) -> dict[str, Any]:
-        return json.loads((self.folder / "run.json").read_text(encoding="utf-8"))
+        return json.loads((self.run_dir / "run.json").read_text(encoding="utf-8"))
 
     def table(self) -> pd.DataFrame:
-        return pd.read_csv(self.folder / "verdict.csv", dtype=str, keep_default_na=False)
+        return pd.read_csv(self.run_dir / "verdict.csv", dtype=str, keep_default_na=False)
 
 
-def run_verdict(root: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> Verdict:
+def run_verdict(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *args: str, job: str = VERDICT_JOB
+) -> Verdict:
     """The verdict's job, as its job file runs it; it may fail."""
     jobs = args or (BUILD, WORD_JOB, *VOICE_JOBS.values())
     monkeypatch.setenv("LBW_WORKSPACE", str(root))
-    monkeypatch.setenv("SLURM_JOB_ID", VERDICT_JOB)
+    monkeypatch.setenv("SLURM_JOB_ID", job)
     monkeypatch.setattr(wordfree_checks, "check_checkout", lambda settings: dict(GIT))
     monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
     monkeypatch.setattr(sys, "argv", ["wordfree_checks.py", "verdict", *jobs])
@@ -700,12 +792,32 @@ def run_verdict(root: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> Verd
         except SystemExit as stop:
             code = int(stop.code or 0)
     folder = root.resolve() / "derived" / "wordfree" / f"verdict-{BUILD}"
-    return Verdict(code, out.getvalue(), err.getvalue(), folder)
+    return Verdict(code, out.getvalue(), err.getvalue(), folder, job)
+
+
+def verdict_files(folder: Path) -> list[str]:
+    """What the verdict folder holds: the verdicts and each verdict job's run folder."""
+    return sorted(path.name for path in folder.iterdir())
 
 
 def chosen_by_step3(root: Path) -> str:
     """The version that step 3 reads from the verdict (wordfree_common.read_verdict)."""
     return str(wordfree_common.read_verdict(Workspace(root.resolve()), BUILD, SETTINGS)["chosen"])
+
+
+VERDICT_FIELDS = {  # of verdict.json and of incomplete-<job>.json alike
+    "status",
+    "step",
+    "launch",
+    "settings_sha256",
+    "exploratory",
+    "inputs",
+    "versions",
+    "chosen",
+    "outcome",
+    "job",
+    "finished_utc",
+}
 
 
 def test_one_version_passes_and_is_chosen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -718,19 +830,7 @@ def test_one_version_passes_and_is_chosen(tmp_path: Path, monkeypatch: pytest.Mo
     ran = run_verdict(tmp_path, monkeypatch)
     assert ran.code == 0, ran.out
     verdict = ran.verdict
-    assert set(verdict) == {
-        "status",
-        "step",
-        "launch",
-        "settings_sha256",
-        "exploratory",
-        "inputs",
-        "versions",
-        "chosen",
-        "outcome",
-        "job",
-        "finished_utc",
-    }
+    assert set(verdict) == VERDICT_FIELDS
     assert (verdict["status"], verdict["step"], verdict["launch"]) == ("done", VERDICT_STEP, BUILD)
     assert (verdict["settings_sha256"], verdict["job"]) == (SETTINGS.sha256, VERDICT_JOB)
     assert verdict["exploratory"] == exploratory_record(
@@ -774,14 +874,19 @@ def test_one_version_passes_and_is_chosen(tmp_path: Path, monkeypatch: pytest.Mo
     assert table.loc[0, "affect_6_exact"] == "7/10"
     run = ran.run
     assert run["status"] == "done"
-    assert run["chosen"] == "shuf"
-    assert run["outputs"] == {
-        "verdict.csv": sha256_file(ran.folder / "verdict.csv"),
-        "verdict.json": sha256_file(ran.folder / "verdict.json"),
+    assert run["job"] == VERDICT_JOB
+    assert (run["chosen"], run["complete"]) == ("shuf", True)
+    assert run["outputs"] == {"verdict.csv": sha256_file(ran.run_dir / "verdict.csv")}
+    assert run["verdict"] == {
+        "file": f"derived/wordfree/verdict-{BUILD}/verdict.json",
+        "sha256": sha256_file(ran.folder / "verdict.json"),
     }
+    assert verdict_files(ran.folder) == [f"run-{VERDICT_JOB}", "verdict.json"]
+    assert sorted(path.name for path in ran.run_dir.iterdir()) == ["run.json", "verdict.csv"]
     line = r"^shuf +0\.9431 +0\.9876 +0\.5127 +0\.4871 +yes +0\.7000 +0\.6600 +yes +yes$"
     assert re.search(line, ran.out, flags=re.MULTILINE)
     assert f"step 3 runs on shuf: bash scripts/wordfree_submit.sh train --launch {BUILD}" in ran.out
+    assert ran.out.endswith(f"verdict: derived/wordfree/verdict-{BUILD}/verdict.json\n")
     assert chosen_by_step3(tmp_path) == "shuf"
 
 
@@ -830,8 +935,10 @@ def test_when_no_version_passes_the_verdict_says_which_bars_failed(
         "no version passes: shuf fails voice; shufl fails whisper WER, wav2vec2 WER, whisper"
         " leakage, wav2vec2 leakage, voice; flat fails wav2vec2 WER, wav2vec2 leakage"
     )
-    assert "step 3 does not run" in ran.out
+    assert "step 3 does not run\n" in ran.out
+    assert "If a job fails" not in ran.out  # a result: nothing to finish
     assert list(ran.table()["chosen"]) == ["False", "False", "False"]
+    assert verdict_files(ran.folder) == [f"run-{VERDICT_JOB}", "verdict.json"]
     with pytest.raises(StepError, match="step 2 chose no version in launch 880"):
         chosen_by_step3(tmp_path)
 
@@ -878,11 +985,39 @@ def test_a_word_check_whose_verdict_disagrees_with_the_bars_is_a_fault(
         " verdict is given"
     )
     assert f"FAILED: StepError: {message}" in ran.out
-    assert not (ran.folder / "verdict.json").exists()
+    # A fault writes no verdict, complete or incomplete: only the job's own failed record.
+    assert verdict_files(ran.folder) == [f"run-{VERDICT_JOB}"]
     assert ran.run["status"] == "failed"
     assert ran.run["error"]["message"] == message
-    with pytest.raises(StepError, match="no verdict of launch 880"):
+    assert (ran.run_dir / "errors.log").is_file()
+    with pytest.raises(StepError, match=r"no verdict of launch 880: step 2 has not finished$"):
         chosen_by_step3(tmp_path)
+
+
+def incomplete_on_step3(job: str = VERDICT_JOB) -> str:
+    """Step 3's refusal when step 2 has only incomplete verdicts (wordfree_common.read_verdict)."""
+    return re.escape(
+        f"no verdict of launch {BUILD}: step 2 has not finished (incomplete verdicts:"
+        f" incomplete-{job}.json in derived/wordfree/verdict-{BUILD}/; docs/wordfree_test.md,"
+        ' section "If a job fails")'
+    )
+
+
+def recovery_lines(again: list[str], verdict_args: str) -> str:
+    """The lines with which an incomplete verdict says how to finish it."""
+    return "".join(
+        [
+            "step 3 does not run yet: the verdict is incomplete\n",
+            'to finish it (docs/wordfree_test.md, section "If a job fails"): submit each job that'
+            " did not finish again, with the same job file and arguments (a voice job that its"
+            " time guard stopped also gets --partition=medium --time=20:00:00); each gets a new"
+            " ID:\n",
+            *(f"  scripts/slurm/submit.sh {line}\n" for line in again),
+            "then a new verdict job, with the new IDs in place of the old ones:\n",
+            "  scripts/slurm/submit.sh --dependency=afterany:<new IDs, joined by :>"
+            f" wordfree_verdict {verdict_args}\n",
+        ]
+    )
 
 
 @pytest.mark.parametrize("how", ["missing", "failed"])
@@ -897,8 +1032,11 @@ def test_a_missing_or_failed_voice_run_makes_the_verdict_incomplete(
         write_voice(tmp_path, "flat", voice_info("flat", pins["flat"], *kept, status="failed"))
     ran = run_verdict(tmp_path, monkeypatch)
     assert ran.code == 0
-    verdict = ran.verdict
-    assert verdict["chosen"] is None
+    # No verdict.json: this job's incomplete verdict, with the fields of a verdict.
+    assert verdict_files(ran.folder) == [f"incomplete-{VERDICT_JOB}.json", f"run-{VERDICT_JOB}"]
+    verdict = ran.incomplete
+    assert set(verdict) == VERDICT_FIELDS
+    assert (verdict["status"], verdict["job"], verdict["chosen"]) == ("done", VERDICT_JOB, None)
     run = f"derived/wordfree/voice_model_flat/run-{VOICE_JOBS['flat']}"
     reason = (
         f"has no run.json ({run})"
@@ -913,7 +1051,19 @@ def test_a_missing_or_failed_voice_run_makes_the_verdict_incomplete(
     assert verdict["versions"]["flat"]["passes"] is None
     assert ran.table().loc[2, "affect_6"] == "not available"
     assert re.search(r"^flat +0\.9431 .* n/a +n/a +n/a +n/a$", ran.out, flags=re.MULTILINE)
-    with pytest.raises(StepError, match=r"step 2 chose no version in launch 880 \(incomplete"):
+    assert (ran.run["status"], ran.run["complete"], ran.run["chosen"]) == ("done", False, None)
+    assert ran.run["verdict"] == {
+        "file": f"derived/wordfree/verdict-{BUILD}/incomplete-{VERDICT_JOB}.json",
+        "sha256": sha256_file(ran.folder / f"incomplete-{VERDICT_JOB}.json"),
+    }
+    # The job says how to finish the verdict: the voice job again, then a new verdict job.
+    assert ran.out.endswith(
+        recovery_lines(
+            [f"wordfree_voice {BUILD} flat"], f"{BUILD} 881 882 883 <new voice job of flat>"
+        )
+        + f"verdict: derived/wordfree/verdict-{BUILD}/incomplete-{VERDICT_JOB}.json\n"
+    )
+    with pytest.raises(StepError, match=incomplete_on_step3()):
         chosen_by_step3(tmp_path)
 
 
@@ -926,12 +1076,81 @@ def test_a_missing_word_check_makes_the_verdict_incomplete(
         write_voice(tmp_path, name, voice_info(name, pins[name], *kept))
     ran = run_verdict(tmp_path, monkeypatch)
     assert ran.code == 0
-    assert ran.verdict["outcome"] == (
+    assert not (ran.folder / "verdict.json").exists()
+    assert ran.incomplete["outcome"] == (
         f"incomplete: the word check (job {WORD_JOB}) has no run.json"
         f" (derived/wordcheck/run-{WORD_JOB})"
     )
-    assert ran.verdict["versions"]["shuf"]["voice_kept"] is True
-    assert ran.verdict["versions"]["shuf"]["words_hidden"] is None
+    assert ran.incomplete["versions"]["shuf"]["voice_kept"] is True
+    assert ran.incomplete["versions"]["shuf"]["words_hidden"] is None
+    assert (
+        recovery_lines([f"wordfree_wordcheck {BUILD}"], f"{BUILD} <new word-check job> 882 883 884")
+        in ran.out
+    )
+
+
+def test_clips_that_did_not_finish_need_a_new_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_inputs(tmp_path)  # the word check and the voice jobs never ran (Slurm cancelled them)
+    folder = tmp_path / "views" / "flat" / f"run-{BUILD}"
+    write_json(folder / "run.json", {"step": BUILD_STEP, "view": "flat", "status": "failed"})
+    ran = run_verdict(tmp_path, monkeypatch)
+    assert ran.code == 0
+    assert ran.incomplete["outcome"].startswith(
+        "incomplete: the clips of flat did not finish: its run.json says 'failed'"
+        f" (views/flat/run-{BUILD}); the word check (job {WORD_JOB}) has no run.json"
+    )
+    assert ran.out.endswith(
+        "step 3 does not run yet: the verdict is incomplete\n"
+        f"the clips of flat did not finish, so no job of launch {BUILD} can read them: launch"
+        " steps 1 and 2 again, bash scripts/wordfree_submit.sh checks (docs/wordfree_test.md,"
+        ' section "If a job fails")\n'
+        f"verdict: derived/wordfree/verdict-{BUILD}/incomplete-{VERDICT_JOB}.json\n"
+    )
+
+
+def test_after_an_incomplete_verdict_a_later_verdict_job_writes_the_verdict_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = (Fraction(7, 10), Fraction(7, 10))
+    words = {"shuf": HIDDEN, "shufl": HEARD, "flat": HIDDEN}
+    pins = step2_inputs(tmp_path, words, {"shuf": kept, "shufl": kept, "flat": None})
+    write_voice(tmp_path, "flat", voice_info("flat", pins["flat"], *kept, status="failed"))
+    first = run_verdict(tmp_path, monkeypatch)
+    assert first.code == 0
+    incomplete = (first.folder / f"incomplete-{VERDICT_JOB}.json").read_bytes()
+    # The failed voice job of flat, submitted again by hand as job 890, then a verdict job.
+    write_voice(tmp_path, "flat", voice_info("flat", pins["flat"], *kept), job="890")
+    jobs = (BUILD, WORD_JOB, VOICE_JOBS["shuf"], VOICE_JOBS["shufl"], "890")
+    second = run_verdict(tmp_path, monkeypatch, *jobs, job="891")
+    assert second.code == 0, second.out
+    verdict = second.verdict
+    assert (verdict["job"], verdict["chosen"]) == ("891", "shuf")
+    assert verdict["outcome"].startswith("shuf chosen: 2 of 3 versions pass (shuf, flat)")
+    assert verdict["exploratory"]["voice_jobs"] == {"shuf": "882", "shufl": "883", "flat": "890"}
+    assert verdict["inputs"]["voice"]["flat"]["run"] == "derived/wordfree/voice_model_flat/run-890"
+    assert second.run["verdict"]["file"] == f"derived/wordfree/verdict-{BUILD}/verdict.json"
+    assert "If a job fails" not in second.out
+    assert chosen_by_step3(tmp_path) == "shuf"
+    # Each job's record stays, the incomplete verdict unchanged; a third job is refused.
+    assert verdict_files(second.folder) == [
+        f"incomplete-{VERDICT_JOB}.json",
+        f"run-{VERDICT_JOB}",
+        "run-891",
+        "verdict.json",
+    ]
+    assert (first.folder / f"incomplete-{VERDICT_JOB}.json").read_bytes() == incomplete
+    assert first.run["status"] == "done"
+    written = (second.folder / "verdict.json").read_bytes()
+    third = run_verdict(tmp_path, monkeypatch, *jobs, job="892")
+    assert third.code == 1
+    assert (
+        "FAILED: StepError: the verdict of launch 880 exists already"
+        f" (derived/wordfree/verdict-{BUILD}/verdict.json): a verdict is written once"
+    ) in third.out
+    assert (second.folder / "verdict.json").read_bytes() == written
+    assert not third.run_dir.exists()
 
 
 def test_the_verdict_is_written_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -940,14 +1159,15 @@ def test_the_verdict_is_written_once(tmp_path: Path, monkeypatch: pytest.MonkeyP
     first = run_verdict(tmp_path, monkeypatch)
     assert first.code == 0
     written = (first.folder / "verdict.json").read_bytes()
-    again = run_verdict(tmp_path, monkeypatch)
+    again = run_verdict(tmp_path, monkeypatch, job="886")
     assert again.code == 1
     assert (
         "FAILED: StepError: the verdict of launch 880 exists already"
-        f" (derived/wordfree/verdict-{BUILD}): a verdict is written once"
+        f" (derived/wordfree/verdict-{BUILD}/verdict.json): a verdict is written once"
     ) in again.out
     assert (first.folder / "verdict.json").read_bytes() == written
     assert first.run["status"] == "done"
+    assert verdict_files(first.folder) == [f"run-{VERDICT_JOB}", "verdict.json"]  # nothing new
 
 
 @pytest.mark.parametrize(
@@ -1001,7 +1221,39 @@ def test_the_verdict_refuses_inputs_that_it_cannot_trust(
     assert ran.code == 1
     assert "FAILED: StepError: " in ran.out
     assert message in ran.out
-    assert not (ran.folder / "verdict.json").exists()
+    assert not list(ran.folder.glob("*.json"))  # no verdict, complete or incomplete
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("bounds", "the word check judged shuf with other bounds than the settings'"),
+        ("results", "the word check: its verdict on shuf and its results hold other numbers"),
+        ("two means", "the voice model of shufl records two different means of in_clips_109"),
+    ],
+)
+def test_the_verdict_refuses_records_that_disagree_with_themselves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, message: str
+) -> None:
+    kept = (Fraction(7, 10), Fraction(7, 10))
+    pins = step2_inputs(tmp_path, dict.fromkeys(NAMES, HIDDEN), dict.fromkeys(NAMES, kept))
+    voice = voice_info("shufl", pins["shufl"], *kept)
+    words = word_check_info(pins, dict.fromkeys(NAMES, HIDDEN), {})
+    if change == "bounds":  # F4 judged with another bound than the settings'
+        words["verdicts"]["shuf"]["min_wer"] = 0.7
+    elif change == "results":  # the verdict's numbers are not its results'
+        words["results"]["wer"]["shuf"]["whisper"] = 0.5
+    else:  # the voice model's own reading and the bar's record of in_clips_109 differ
+        voice["results"]["reading"]["in_clips_109"]["exact"] = "1/2"
+    shutil.rmtree(tmp_path / "derived" / "wordcheck")
+    shutil.rmtree(tmp_path / "derived" / "wordfree" / "voice_model_shufl")
+    write_word_check(tmp_path, words)
+    write_voice(tmp_path, "shufl", voice)
+    ran = run_verdict(tmp_path, monkeypatch)
+    assert ran.code == 1
+    assert f"FAILED: StepError: {message}" in ran.out
+    assert not list(ran.folder.glob("*.json"))  # no verdict, complete or incomplete
+    assert ran.run["status"] == "failed"
 
 
 # The command line and the job files ------------------------------------------------------------
@@ -1065,7 +1317,7 @@ JOB_FILES = {
             "#SBATCH --gres=gpu:1",
             "#SBATCH --cpus-per-task=8",
             "#SBATCH --mem=32G",
-            "#SBATCH --time=06:00:00",
+            "#SBATCH --time=12:00:00",  # as check_views.sbatch: a job killed at its limit is lost
             "nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv",
         ],
         'python scripts/wordfree_checks.py wordcheck "$@"',

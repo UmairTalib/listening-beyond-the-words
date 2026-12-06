@@ -14,7 +14,10 @@ knows when it submits, so no job needs shared state:
   derived/wordfree/listen-<build job>/                 a few listening copies (no rule reads them)
   derived/wordcheck/run-<word-check job>/              scripts/check_views.py --views <versions>
   derived/wordfree/voice_model_<version>/run-<job>/    the voice model on one version
-  derived/wordfree/verdict-<build job>/                step 2's verdict and the choice
+  derived/wordfree/verdict-<build job>/                step 2's verdict and the choice: verdict.json
+                                                       once every input is done, or
+                                                       incomplete-<verdict job>.json; and the
+                                                       run-<verdict job>/ of each verdict job
   cache/<chosen>/run-<cache job>/                      the encoder cache of the chosen version
   derived/cache_check/run-<verify job>/                its check (build_caches.py --verify)
   derived/wordfree/scores-<build job>/                 the untrained model and the pilot's kept
@@ -61,7 +64,8 @@ DATA = REPO / "configs" / "pilot" / "data.yaml"
 FOLDER = "wordfree"  # derived/wordfree/ and runs/wordfree/
 STUDY = "wordfree"  # the study name of the retrained runs (runs/wordfree/wordfree-...)
 BUILD_STEP = "wordfree_build"
-PILOT_VIEWS = ("x0", "x1", "x2", "rev")  # the pilot's clip versions; a version never takes their names
+# The pilot's clip versions; a version never takes their names.
+PILOT_VIEWS = ("x0", "x1", "x2", "rev")
 METHODS = ("shuffle", "flatten")
 SAMPLING_RATE = 16_000
 NOTE = (
@@ -219,9 +223,13 @@ def _version(name: str, block: Any) -> Version:
                 " times and tilt_order < lpc_order < frame / 4"
             )
         if not all(isinstance(v, int | float) and not isinstance(v, bool) for v in (lag, floor)):
-            raise StepError(f"wordfree.yaml: versions.{name}: lag window and noise floor are numbers")
+            raise StepError(
+                f"wordfree.yaml: versions.{name}: lag window and noise floor are numbers"
+            )
         if not (0 <= float(lag) < SAMPLING_RATE / 2 and 0 <= float(floor) < 1):
-            raise StepError(f"wordfree.yaml: versions.{name}: lag window or noise floor out of range")
+            raise StepError(
+                f"wordfree.yaml: versions.{name}: lag window or noise floor out of range"
+            )
         return Version(
             name,
             method,
@@ -510,15 +518,28 @@ def write_data_config(
         f" this checkout with the test's pins added. {NOTE}.\n"
     )
     path.write_text(header + yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    os.chmod(path, 0o600)
+    path.chmod(0o600)
     return path, yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def read_verdict(workspace: Workspace, build_job: str, settings: Settings) -> dict[str, Any]:
-    """Step 2's verdict of a launch; step 3 refuses unless it chose a version."""
-    path = verdict_dir(workspace, build_job) / "verdict.json"
+    """Step 2's verdict of a launch; step 3 refuses unless it chose a version.
+
+    Only verdict.json is read, which the verdict writes once every input of step 2 is done.
+    A verdict job that found an input missing or failed wrote ``incomplete-<job>.json``
+    instead; that file is never read as a verdict, only named in the refusal.
+    """
+    folder = verdict_dir(workspace, build_job)
+    path = folder / "verdict.json"
     if not path.is_file():
-        raise StepError(f"no verdict of launch {build_job}: step 2 has not finished")
+        found = sorted(file.name for file in folder.glob("incomplete-*.json"))
+        named = (
+            f" (incomplete verdicts: {', '.join(found)} in derived/{FOLDER}/{folder.name}/;"
+            ' docs/wordfree_test.md, section "If a job fails")'
+            if found
+            else ""
+        )
+        raise StepError(f"no verdict of launch {build_job}: step 2 has not finished{named}")
     verdict = json.loads(path.read_text(encoding="utf-8"))
     if verdict.get("status") != "done":
         raise StepError(f"the verdict of launch {build_job} did not finish")
@@ -529,7 +550,9 @@ def read_verdict(workspace: Workspace, build_job: str, settings: Settings) -> di
             " does not run"
         )
     if verdict.get("settings_sha256") != settings.sha256:
-        raise StepError("the verdict was read under other settings than configs/wordfree/wordfree.yaml")
+        raise StepError(
+            "the verdict was read under other settings than configs/wordfree/wordfree.yaml"
+        )
     return verdict
 
 

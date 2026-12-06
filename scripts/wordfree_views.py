@@ -551,8 +551,9 @@ def build_all(
 ) -> dict[str, Any]:
     """Build every version of every segment of the pinned x0 clips, then the listening copies.
 
-    The job's ``progress`` holds the first version's run, which the caller records on a
-    failure (``record_failure``); the other versions' runs are recorded failed here.
+    The job's ``progress`` holds the first version's run as soon as its folder exists, and
+    the caller records it on a failure (``record_failure``); the other versions' runs that
+    exist by then are recorded failed here.
 
     Returns:
         Each version's run.json content, as written.
@@ -628,11 +629,18 @@ def build_all(
                 common.BUILD_STEP, git, job, settings, version=version.name, method=version.method
             ),
         }
-    for name in names:
-        run_dirs[name].mkdir(parents=True, exist_ok=False)
-        write_json(run_dirs[name] / "run.json", infos[name])
+    # The first version's run is the job's progress from the moment its folder exists, so that
+    # main records any failure there; the others are made inside the try, which records those
+    # that exist.
+    run_dirs[names[0]].mkdir(parents=True, exist_ok=False)
     progress.run_dir, progress.info = run_dirs[names[0]], infos[names[0]]
+    write_json(run_dirs[names[0]] / "run.json", infos[names[0]])
+    made: list[str] = []
     try:
+        for name in names[1:]:
+            run_dirs[name].mkdir(parents=True, exist_ok=False)
+            made.append(name)
+            write_json(run_dirs[name] / "run.json", infos[name])
         rows: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
         stats: dict[str, dict[str, int]] = {name: {} for name in names}
         for session, group in manifest.groupby("session", sort=True):
@@ -717,7 +725,7 @@ def build_all(
         print(f"done in {minutes:.1f} min")
         return infos
     except BaseException as caught:
-        for name in names[1:]:  # the first version's run is the job's progress: main records it
+        for name in made:  # the first version's run is the job's progress: main records it
             record_failure(
                 caught, Progress(run_dirs[name], infos[name], progress.segment, progress.part)
             )

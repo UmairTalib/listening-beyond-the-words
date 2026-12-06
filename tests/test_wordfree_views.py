@@ -343,6 +343,21 @@ def autocorrelation(frame: np.ndarray, lags: int) -> np.ndarray:
     return np.correlate(frame, frame, "full")[len(frame) - 1 : len(frame) + lags]
 
 
+def reference_levinson(r: np.ndarray, order: int) -> tuple[np.ndarray, float, bool]:
+    """The textbook recursion on one frame; stable if every error on the way is finite and > 0."""
+    a = np.array([1.0])
+    error = float(r[0])
+    stable = math.isfinite(error) and error > 0
+    with np.errstate(all="ignore"):
+        for i in range(1, order + 1):
+            k = -(r[i] + sum(a[j] * r[i - j] for j in range(1, i))) / error
+            extended = np.append(a, 0.0)
+            a = extended + k * extended[::-1]
+            error = float(error * (1 - k * k))
+            stable = stable and math.isfinite(error) and error > 0
+    return a, error, stable and bool(np.all(np.isfinite(a)))
+
+
 def test_levinson_solves_the_normal_equations_of_every_frame() -> None:
     rng = np.random.default_rng(5)
     frames = lfilter([1.0], [1.0, -1.6, 0.8], rng.normal(size=(6, 512)), axis=1) * wv.hann(512)
@@ -369,6 +384,21 @@ def test_levinson_marks_frames_without_a_positive_error_and_leaves_the_others_al
     assert np.array_equal(a[0], alone[0])
     assert np.array_equal(a[4], alone[0])
     assert error[0] == alone_error[0]
+
+
+def test_levinson_marks_a_frame_whose_error_turns_negative_on_the_way_but_stays_finite() -> None:
+    r = np.array([[1.0, 0.99, 0.5, *[0.0] * 19]])  # no signal's autocorrelation: |k| > 1 at 2
+    a, error, stable = wv.levinson(r, 20)
+    expected, expected_error, expected_stable = reference_levinson(r[0], 20)
+    assert not expected_stable
+    np.testing.assert_allclose(a[0], expected, rtol=1e-12)
+    assert error[0] == pytest.approx(expected_error, rel=1e-12)
+    assert np.all(np.isfinite(a))
+    assert error[0] > 0  # finite, and positive again at the end
+    assert stable.tolist() == [False]
+    _, first_error, first_stable = wv.levinson(r, 1)  # order 1 is still stable
+    assert first_stable.tolist() == [True]
+    assert first_error[0] == pytest.approx(1 - 0.99**2)
 
 
 def unit_gain(changed: bool) -> wv.GainFunction:
@@ -437,6 +467,81 @@ def test_flattening_a_vowel_removes_its_formant_peaks_and_keeps_its_pitch() -> N
     assert rms(out) == pytest.approx(rms(sound), rel=0.1)  # each frame keeps its energy
 
 
+def reference_flatten(
+    part: np.ndarray, flatten: common.FlattenSettings
+) -> tuple[np.ndarray, int, int]:
+    """The rule (docs/wordfree_test.md, step 1; formant_gain), one frame at a time in a plain loop.
+
+    Periodic Hann frames of the part padded with ``frame`` zeros before and ``frame + hop``
+    after; per frame the linear autocorrelation at lags 0 to lpc_order, the Gaussian lag
+    window, the white-noise correction, the activity test, the recursions of both orders,
+    the gain per bin, the frame's energy kept; then the frames windowed again, added up
+    and divided by the added squared window; the part's samples cut out.
+    """
+    frame, hop = flatten.frame, flatten.hop
+    window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(frame) / frame)
+    padded = np.concatenate((np.zeros(frame), part, np.zeros(frame + hop)))
+    lags = range(flatten.lpc_order + 1)
+    lag_window = [
+        math.exp(-0.5 * (2 * math.pi * flatten.lag_window_hz * k / RATE) ** 2) for k in lags
+    ]
+    out = np.zeros(len(padded))
+    weight = np.zeros(len(padded))
+    frames = changed = 0
+    for start in range(0, len(padded) - frame + 1, hop):
+        frames += 1
+        windowed = padded[start : start + frame] * window
+        r = np.array([windowed[: frame - k] @ windowed[k:] * lag_window[k] for k in lags])
+        r[0] *= 1 + flatten.noise_floor
+        gain = np.ones(frame // 2 + 1)
+        change = False
+        if r[0] > frame * 1e-10:  # an RMS above 1e-5
+            a_p, e_p, stable_p = reference_levinson(r, flatten.lpc_order)
+            a_t, e_t, stable_t = reference_levinson(r[: flatten.tilt_order + 1], flatten.tilt_order)
+            if stable_p and stable_t:
+                with np.errstate(all="ignore"):
+                    found = (
+                        math.sqrt(e_t / e_p)
+                        * np.abs(np.fft.rfft(a_p, n=frame))
+                        / np.abs(np.fft.rfft(a_t, n=frame))
+                    )
+                if np.all(np.isfinite(found)):
+                    gain, change = found, True
+        y = np.fft.irfft(np.fft.rfft(windowed, n=frame) * gain, n=frame)
+        if change:
+            changed += 1
+            energy = y @ y
+            if energy > 0:
+                y = y * math.sqrt((windowed @ windowed) / energy)
+        out[start : start + frame] += y * window
+        weight[start : start + frame] += window * window
+    inside = weight > 1e-12
+    out[inside] /= weight[inside]
+    return out[frame : frame + len(part)], frames, changed
+
+
+@pytest.mark.parametrize("kind", ["noise", "sine", "vowel", "half_silent", "lsb_noise"])
+def test_flattening_follows_the_rule_frame_by_frame(kind: str) -> None:
+    rng = np.random.default_rng(31)
+    n = 9_001
+    t = np.arange(n) / RATE
+    parts = {
+        "noise": rng.normal(0, 0.1, n),
+        "sine": 0.3 * np.sin(2 * np.pi * 200 * t),
+        "vowel": 0.3 * vowel(n),
+        "half_silent": np.concatenate((np.zeros(n // 2), speech_part(n - n // 2, rng))),
+        # A few steps of 16 bits: an RMS of about 6e-5, just above the activity threshold.
+        "lsb_noise": rng.integers(-3, 4, n) / 32_768,
+    }
+    part = parts[kind]
+    out, frames, changed = wv.flatten_formants(part, FLAT)
+    expected, expected_frames, expected_changed = reference_flatten(part, FLAT)
+    assert (frames, changed) == (expected_frames, expected_changed)
+    assert 0 < changed < frames  # the frames of the padding alone are left as they are
+    np.testing.assert_allclose(out, expected, rtol=0, atol=1e-10)
+    assert np.max(np.abs(out - part)) > 0.01 * np.max(np.abs(part))  # the rule changes the part
+
+
 def test_silence_stays_silence() -> None:
     out, frames, changed = wv.flatten_formants(np.zeros(8_000), FLAT)
     assert np.array_equal(out, np.zeros(8_000))
@@ -488,9 +593,22 @@ def test_flatten_refuses_an_empty_part() -> None:
 # One segment -----------------------------------------------------------------------------------
 
 
+@dataclasses.dataclass(frozen=True)
+class ByHand:
+    """One version of one segment, rebuilt step by step."""
+
+    pcm16: np.ndarray
+    rms_gain: float  # x0's RMS over the RMS of the joined new parts
+    peak_factor: float  # 0.99 over the peak after the RMS gain, where that peak is above 0.99
+
+    @property
+    def gain(self) -> float:
+        return self.rms_gain * self.peak_factor
+
+
 def built_by_hand(
     samples: np.ndarray, starts: list[int], ends: list[int], segment: str
-) -> dict[str, np.ndarray]:
+) -> dict[str, ByHand]:
     """Each version rebuilt step by step from the library's pieces and the transforms."""
     from listening_beyond_words.views import clip_rms, limit_peak, set_rms
 
@@ -505,10 +623,12 @@ def built_by_hand(
         else:
             assert version.flatten is not None
             new = [wv.flatten_formants(part, version.flatten)[0] for part in parts]
-        clip, _, _ = join_parts([fade_part(part, fade=FADE) for part in new], gap=GAP_SECONDS)
-        clip, _ = set_rms(clip, clip_rms(x0))
+        raw, _, _ = join_parts([fade_part(part, fade=FADE) for part in new], gap=GAP_SECONDS)
+        rms_gain = rms(x0) / rms(raw)
+        peak = float(np.max(np.abs(raw * rms_gain)))
+        clip, _ = set_rms(raw, clip_rms(x0))
         clip, _, _ = limit_peak(clip, 0.99)
-        found[version.name] = to_pcm16(clip)
+        found[version.name] = ByHand(to_pcm16(clip), rms_gain, 0.99 / peak if peak > 0.99 else 1.0)
     return found
 
 
@@ -534,9 +654,10 @@ def test_build_versions_keeps_x0s_parts_gaps_and_rms() -> None:
             assert version.pcm16[end - 1] == 0
         assert not version.peak_limited
         assert rms(version.pcm16 / 32_768) == pytest.approx(x0_rms, rel=1e-3)
-        assert version.gain > 0
         assert not np.array_equal(version.pcm16, samples)
-        assert np.array_equal(version.pcm16, by_hand[name])
+        assert np.array_equal(version.pcm16, by_hand[name].pcm16)
+        assert by_hand[name].peak_factor == 1.0
+        assert version.gain == pytest.approx(by_hand[name].rms_gain, rel=1e-12)
     assert set(built["shuf"].stats) == {"pieces", "joins", "kept_neighbours"}
     assert built["shuf"].stats["joins"] == built["shuf"].stats["pieces"] - 1
     assert built["shuf"].stats["pieces"] > built["shufl"].stats["pieces"]
@@ -565,10 +686,15 @@ def test_build_versions_scales_a_loud_clip_down_to_the_peak_limit() -> None:
     built = wv.build_versions(
         samples, starts, ends, SETTINGS, "300_009", fade=FADE, peak_limit=0.99
     )
-    for version in built.values():
+    by_hand = built_by_hand(samples, starts, ends, "300_009")
+    for name, version in built.items():
         assert version.peak_limited
         assert int(np.max(np.abs(version.pcm16.astype(np.int64)))) == round(0.99 * 32_768)
         assert rms(version.pcm16 / 32_768) < rms(samples / 32_768)
+        assert np.array_equal(version.pcm16, by_hand[name].pcm16)
+        # The gain recorded (gain_db) is the RMS gain times the peak factor, as x2's.
+        assert by_hand[name].peak_factor < 1.0
+        assert version.gain == pytest.approx(by_hand[name].gain, rel=1e-12)
     check_segment_views(
         {"x0": samples, **{name: b.pcm16 for name, b in built.items()}},
         starts,
@@ -822,6 +948,34 @@ def test_a_job_that_slurm_stops_leaves_every_version_failed(
         assert info["status"] == "failed"
         assert info["error"]["message"] == STOPPED
         assert "finished_utc" in info
+
+
+def test_a_stop_while_the_run_folders_are_made_leaves_each_folder_made_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = make_x0(tmp_path / "workspace")
+    patch_main(monkeypatch, fake, listening(2), "8806")
+    calls: list[Path] = []
+    write_json_of_the_job = wv.write_json
+
+    def stopped(path: Path, data: dict[str, Any]) -> None:
+        calls.append(path)
+        if len(calls) == 2:  # the second version's run.json, its folder just made
+            raise SystemExit(STOPPED)
+        write_json_of_the_job(path, data)
+
+    monkeypatch.setattr(wv, "write_json", stopped)
+    with pytest.raises(SystemExit) as ended:
+        wv.main()
+    assert ended.value.code == 1
+    assert f"FAILED: SystemExit: {STOPPED}" in capsys.readouterr().out
+    assert calls == [run_dir_of(fake, name, "8806") / "run.json" for name in ("shuf", "shufl")]
+    for name in ("shuf", "shufl"):
+        info = read_info(run_dir_of(fake, name, "8806"))
+        assert info["status"] == "failed"
+        assert info["error"]["message"] == STOPPED
+        assert (run_dir_of(fake, name, "8806") / "errors.log").is_file()
+    assert not run_dir_of(fake, "flat", "8806").exists()
 
 
 def test_the_job_refuses_to_run_outside_slurm(

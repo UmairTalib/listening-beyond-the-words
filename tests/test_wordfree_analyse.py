@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -30,9 +30,14 @@ from sklearn.metrics import roc_auc_score
 import evaluate_fakes as fakes
 from listening_beyond_words import training
 from listening_beyond_words.config import load_arm
-from listening_beyond_words.evaluation import draw_counts
+from listening_beyond_words.evaluation import (
+    draw_counts,
+    draws_sha256,
+    interval,
+    standard_error,
+)
 from listening_beyond_words.followup import Fold, Number, auroc_number
-from listening_beyond_words.runinfo import StepError
+from listening_beyond_words.runinfo import StepError, item_seed
 from listening_beyond_words.zeroshot import SCORE_COLUMNS
 from wordcheck_fakes import assert_only_aggregates_leave
 from x1_fakes import REPO
@@ -133,6 +138,93 @@ def test_rounds_are_both_or_the_first() -> None:
     for text in ("2", "1, 2", "2,1", "", "1,2,3"):
         with pytest.raises(StepError, match="rounds"):
             analyse.parse_rounds(text, SETTINGS)
+
+
+# Each number that read_numbers may read, and the ones that it must not read in their place
+# (W stands for the chosen version): the exact mean of every fold-run, before a test's changes.
+MEANS = {
+    ("auroc_b0", "W"): Fraction(1, 2),
+    ("auroc_b1", "W"): Fraction(1, 2),
+    ("auroc_cpg", "W"): Fraction(1, 2),
+    ("auroc_b1w", "W"): Fraction(1, 2),
+    ("auroc_cpgw", "W"): Fraction(1, 2),
+    ("cpg_minus_b0", "W"): Fraction(0),
+    ("cpgw_minus_b0", "W"): Fraction(0),
+    ("b1w_minus_b0", "W"): Fraction(0),
+    ("b1w_minus_b0", "x0"): Fraction(0),
+    ("cpgw_minus_b1w", "W"): Fraction(0),
+    ("cpgw_minus_b0", "x0"): Fraction(0),
+}
+READ = {
+    ("auroc_b0", CHOSEN),
+    ("auroc_b1", CHOSEN),
+    ("auroc_cpg", CHOSEN),
+    ("auroc_b1w", CHOSEN),
+    ("auroc_cpgw", CHOSEN),
+    ("cpg_minus_b0", CHOSEN),
+    ("b1w_minus_b0", CHOSEN),
+    ("cpgw_minus_b1w", CHOSEN),
+    ("cpgw_minus_b0", "x0"),
+}
+
+
+def read_on(changes: dict[tuple[str, str], Fraction]) -> tuple[dict[tuple[str, str], str], str]:
+    """read_numbers on numbers whose exact means are given, the same in every fold-run."""
+    numbers = {}
+    for (name, view), mean in {**MEANS, **changes}.items():
+        view = CHOSEN if view == "W" else view
+        kind = "auroc" if name.startswith("auroc_") else "difference"
+        numbers[(name, view)] = Number(
+            name, kind, view, dict.fromkeys(FOLD_RUNS, mean), np.zeros((3, len(FOLD_RUNS)))
+        )
+    job = SimpleNamespace(settings=SETTINGS, chosen=CHOSEN, rounds=(1, 2))
+    readings, name = analyse.read_numbers(job, numbers)
+    assert set(readings) == READ
+    return {key: value[0] for key, value in readings.items()}, name
+
+
+def test_red_and_r4_read_cpgw_minus_b0_on_x0_only() -> None:
+    readings, name = read_on(
+        {
+            ("cpgw_minus_b0", "x0"): Fraction(-4, 100),
+            ("cpgw_minus_b0", "W"): Fraction(1, 5),
+            ("cpgw_minus_b1w", "W"): Fraction(1, 10),
+        }
+    )
+    assert readings[("cpgw_minus_b0", "x0")] == analyse.WORSE
+    assert name == analyse.RED
+
+
+def test_green_reads_cpgw_minus_b1w_on_w() -> None:
+    readings, name = read_on(
+        {("cpgw_minus_b1w", "W"): Fraction(3, 100), ("cpgw_minus_b0", "x0"): Fraction(-1, 25) + EPS}
+    )
+    assert name == analyse.GREEN
+    assert readings[("cpgw_minus_b1w", CHOSEN)] == analyse.MORE
+
+
+def test_amber_reads_b1w_not_b1() -> None:
+    _, name = read_on({("auroc_b1w", "W"): Fraction(3, 5), ("auroc_b1", "W"): Fraction(1, 2)})
+    assert name == analyse.AMBER
+    _, name = read_on({("auroc_b1", "W"): Fraction(3, 5)})
+    assert name == analyse.GREY
+
+
+def test_r1_and_r2_read_their_own_numbers() -> None:
+    readings, _ = read_on(
+        {
+            ("b1w_minus_b0", "W"): Fraction(3, 100),
+            ("cpg_minus_b0", "W"): Fraction(3, 100),
+            ("auroc_cpg", "W"): Fraction(3, 5),
+        }
+    )
+    assert readings[("b1w_minus_b0", CHOSEN)] == analyse.TEACHES
+    assert readings[("cpg_minus_b0", CHOSEN)] == analyse.ROBUST
+    assert readings[("auroc_cpg", CHOSEN)] == analyse.USES_VOICE
+    readings, _ = read_on({("b1w_minus_b0", "x0"): Fraction(3, 100)})
+    assert readings[("b1w_minus_b0", CHOSEN)] == analyse.NO_EFFECT
+    readings, _ = read_on({("cpgw_minus_b0", "W"): Fraction(3, 100)})
+    assert readings[("cpg_minus_b0", CHOSEN)] == analyse.NOT_ROBUST
 
 
 # The choice of the retrained runs -----------------------------------------------------------------
@@ -259,6 +351,47 @@ def test_select_runs_names_what_keeps_the_numbers_unread(tmp_path: Path) -> None
     assert len(found.counted) == 8
 
 
+def test_the_run_that_started_first_counts_whenever_it_finished(tmp_path: Path) -> None:
+    every_run(tmp_path)
+    shutil.rmtree(tmp_path / "runs" / "wordfree" / run_folder("b1", 1, 1))
+    # The run that started first finished last, and its folder's name sorts last.
+    early = fake_record("b1", 1, 1, stamp="2", started="2026-12-06T10:00:00+00:00")
+    early["finished_utc"] = "2026-12-06T13:00:00+00:00"
+    late = fake_record("b1", 1, 1, stamp="1", started="2026-12-06T11:00:00+00:00")
+    late["finished_utc"] = "2026-12-06T12:00:00+00:00"
+    write_record(tmp_path, run_folder("b1", 1, 1, stamp="2"), early)
+    write_record(tmp_path, run_folder("b1", 1, 1, stamp="1"), late)
+    found = analyse.select_runs(tmp_path, BUILD, ("b1", "cpg"), (1, 2))
+    assert found.reasons == {}
+    assert found.counted[("b1", 1, 1)].run.endswith(run_folder("b1", 1, 1, stamp="2"))
+    assert "started first and counts" in found.others[run_folder("b1", 1, 1, stamp="1")]
+
+
+def test_a_timing_record_or_one_without_its_version_never_counts(tmp_path: Path) -> None:
+    every_run(tmp_path)
+    timing = fake_record("cpg", 1, 3, stamp="0")  # started before the real run
+    timing["timing"] = True
+    write_record(tmp_path, run_folder("cpg", 1, 3, stamp="0"), timing)
+    found = analyse.select_runs(tmp_path, BUILD, ("b1", "cpg"), (1, 2))
+    assert set(found.reasons) == {run_folder("cpg", 1, 3, stamp="0")}
+    assert found.counted[("cpg", 1, 3)].run.endswith(run_folder("cpg", 1, 3))
+    record = {
+        **fake_record("cpg", 1, 1),
+        "git": {"commit": "f" * 40, "dirty": False},
+        "allow_dirty": False,
+        "config": {"file": "configs/pilot/cpg.yaml"},
+        "inputs": {"labels": {"run": "a"}, "partitions": {"run": "b"}},
+        "results": {"rules": {"f1": {"passes": True}}},
+        "outputs": {"scores.parquet": "3" * 64},
+    }
+    del record["exploratory"]["chosen"]
+    config = {"labels": {"run": "a"}, "partitions": {"run": "b"}}
+    run = analyse.Retrained(("cpg", 1, 1), "runs/wordfree/x", record)
+    assert analyse.run_problems(run, config, CHOSEN) == [
+        f"it did not train with {CHOSEN} in x2's place"
+    ]
+
+
 def test_run_problems_name_every_rule_a_run_breaks() -> None:
     config = {
         "labels": {"run": "a", "sha256": "1" * 64},
@@ -290,18 +423,32 @@ def test_run_problems_name_every_rule_a_run_breaks() -> None:
     assert "its run.json does not say that F1 passed" in problems
 
 
-def test_record_problems_read_what_a_record_says() -> None:
-    good = {
-        "scores_sha256": "1" * 64,
+KEPT_RUN = "runs/pilot/mine"
+
+
+def scores_record(sha256: str, **values: Any) -> dict[str, Any]:
+    """The record of a scores file of this test, with every field that wordfree_score writes."""
+    return {
+        "step": "wordfree_score",
+        **values,
+        "view": CHOSEN,
+        "x0_check": {"segments": 8, "largest_gap": 0.0, "exact": True, "tolerance": 1e-3},
         "watch_flagged": 0,
         "non_finite": 0,
-        "x0_check": {"largest_gap": 0.0},
+        "launch": BUILD,
+        "exploratory": {"step": "wordfree_score", "launch": BUILD, "chosen": CHOSEN},
+        "status": "done",
+        "scores_sha256": sha256,
     }
+
+
+def test_record_problems_read_what_a_record_says() -> None:
+    good = scores_record("1" * 64, arm="zeroshot")
     assert analyse.record_problems(good, BUILD, CHOSEN, 1e-3, None) == []
-    assert (
-        analyse.record_problems({"x0_check": {"largest_gap": 1e-3}}, BUILD, CHOSEN, 1e-3, None)
-        == []
-    )
+    kept = scores_record("1" * 64, run=KEPT_RUN, arm="b0")
+    assert analyse.record_problems(kept, BUILD, CHOSEN, 1e-3, KEPT_RUN) == []
+    at_the_bound = {**kept, "x0_check": {"largest_gap": 1e-3}}
+    assert analyse.record_problems(at_the_bound, BUILD, CHOSEN, 1e-3, KEPT_RUN) == []
     bad = {
         "status": "failed",
         "watch_flagged": 2,
@@ -311,7 +458,48 @@ def test_record_problems_read_what_a_record_says() -> None:
         "view": "x0",
         "exploratory": {"launch": "1"},
     }
-    assert len(analyse.record_problems(bad, BUILD, CHOSEN, 1e-3, "runs/pilot/mine")) == 7
+    assert len(analyse.record_problems(bad, BUILD, CHOSEN, 1e-3, KEPT_RUN)) == 7
+
+
+@pytest.mark.parametrize(
+    ("key", "words"),
+    [
+        ("status", "it says None, not 'done'"),
+        ("watch_flagged", "it does not record watch_flagged"),
+        ("non_finite", "it does not record non_finite"),
+        ("x0_check", "its x0 check found a gap above 0.001, or none"),
+        ("view", f"it holds another view than {CHOSEN}, or names none"),
+        ("exploratory", "it belongs to another launch, or names none"),
+        ("run", f"it names another run than {KEPT_RUN}, or none"),
+    ],
+)
+def test_record_problems_refuse_a_record_that_does_not_say(key: str, words: str) -> None:
+    record = scores_record("1" * 64, run=KEPT_RUN)
+    del record[key]
+    assert analyse.record_problems(record, BUILD, CHOSEN, 1e-3, KEPT_RUN) == [words]
+
+
+@pytest.mark.parametrize(
+    "check",
+    [{}, {"max_gap": 0.0}, {"largest_gap": None}, {"largest_gap": True}, {"largest_gap": "0"}]
+    + [{"largest_gap": value} for value in (float("nan"), float("inf"), 0.0011)],
+)
+def test_record_problems_refuse_an_x0_check_without_a_gap_within_the_tolerance(
+    check: dict[str, Any],
+) -> None:
+    record = {**scores_record("1" * 64), "x0_check": check}
+    assert analyse.record_problems(record, BUILD, CHOSEN, 1e-3, None) == [
+        "its x0 check found a gap above 0.001, or none"
+    ]
+
+
+def test_record_problems_of_a_record_that_says_nothing() -> None:
+    assert len(analyse.record_problems({}, BUILD, CHOSEN, 1e-3, None)) == 6
+    assert len(analyse.record_problems({}, BUILD, CHOSEN, 1e-3, KEPT_RUN)) == 7
+    other = {**scores_record("1" * 64), "exploratory": {"launch": "3999"}}
+    assert analyse.record_problems(other, BUILD, CHOSEN, 1e-3, None) == [
+        "it belongs to another launch, or names none"
+    ]
 
 
 # The numbers --------------------------------------------------------------------------------------
@@ -370,6 +558,19 @@ def test_paired_differences_keep_the_fold_runs_both_have() -> None:
     assert set(found.folds.values()) == {Fraction(1, 5)}
     assert np.array_equal(found.resampled, first.resampled[:, 1:] - second.resampled)
     assert analyse.paired(first, number("auroc_b1", [], 5)) is None
+
+
+def test_table_row_has_each_level_and_the_standard_error() -> None:
+    assert BARS.levels == (0.8, 0.95)
+    resampled = np.arange(400, dtype=np.float64).reshape(200, 2) / 400
+    folds = {(1, 1): Fraction(1, 2), (1, 2): Fraction(1, 2)}
+    number = Number("auroc_b0", "auroc", "x0", folds, resampled)
+    row = analyse.table_row(number, (1,), BARS.levels)
+    means = number.means()
+    assert (row["low_80"], row["high_80"]) == interval(means, 0.8)
+    assert (row["low_95"], row["high_95"]) == interval(means, 0.95)
+    assert row["low_95"] < row["low_80"] < row["high_80"] < row["high_95"]
+    assert row["se"] == standard_error(means)
 
 
 # The job on a synthetic workspace -----------------------------------------------------------------
@@ -493,12 +694,7 @@ def make_wordfree(folder: Path) -> Wordfree:
     sha = write_parquet(wordfree.scores / "zeroshot.parquet", zeroshot)
     fakes.write_json(
         wordfree.scores / "zeroshot.json",
-        {
-            "clips": len(zeroshot),
-            "x0_check": {"segments": 8, "largest_gap": 0.0},
-            "scores_sha256": sha,
-            "exploratory": {"launch": BUILD},
-        },
+        scores_record(sha, arm="zeroshot", clips=len(zeroshot)),
     )
     for arm in ("b0", "b1", "cpg"):
         for number, fold in FOLD_RUNS:
@@ -509,17 +705,9 @@ def make_wordfree(folder: Path) -> Wordfree:
             sha = write_parquet(wordfree.scores / f"{name}.parquet", table)
             fakes.write_json(
                 wordfree.scores / f"{name}.json",
-                {
-                    "run": fakes.run_name(arm, number, fold),
-                    "arm": arm,
-                    "round": number,
-                    "fold": fold,
-                    "view": CHOSEN,
-                    "x0_check": {"segments": 8, "largest_gap": 0.0, "exact": True},
-                    "watch_flagged": 0,
-                    "non_finite": 0,
-                    "scores_sha256": sha,
-                },
+                scores_record(
+                    sha, run=fakes.run_name(arm, number, fold), arm=arm, round=number, fold=fold
+                ),
             )
     for arm in ("b1", "cpg"):
         name = analyse.retrained(arm)
@@ -653,6 +841,12 @@ def test_job_reads_a_complete_launch(wordfree: Wordfree) -> None:
     assert len(info["inputs"]["retrained_runs"]) == 20
     assert len(info["inputs"]["scores"]["files"]) == 31
     assert info["seeds"]["bootstrap"]["resamples"] == RESAMPLES
+    # The draws come from the fixed stream, on both rounds' folds, from the labels alone.
+    assert BARS.bootstrap_seed == 123
+    rng = np.random.default_rng(item_seed(123, "wordfree", "bootstrap"))
+    labels = wordfree.base.labels["label"].astype("int64")
+    counts, _ = draw_counts(labels, wordfree.base.partitions, rng, RESAMPLES)
+    assert info["seeds"]["bootstrap"]["draws_sha256"] == draws_sha256(counts)
     table = ended.table
     assert len(table) == 12 + 10
     assert set(table["fold_runs"]) == {10}
@@ -698,6 +892,8 @@ def test_job_reads_a_complete_launch(wordfree: Wordfree) -> None:
     # The new runs' facts are reported: hours of all 20, the gain-alive share of the 10 CPG-w runs.
     facts = info["results"]["retrained"]
     assert facts["training_hours"]["runs"] == 20
+    hours = 4 * sum(1.0 + fold / 10 for fold in range(1, 6))  # the training part of each run
+    assert facts["training_hours"]["total"] == pytest.approx(hours)
     assert facts["gain_alive_pooled"]["runs"] == 10
     assert facts["gain_alive_pooled"]["share"] == 0.5
     assert facts["runs"]["cpgw_r1_f1"]["gain_alive"]["f2_passes"] is True
@@ -776,6 +972,49 @@ def test_job_reads_nothing_when_a_scores_file_does_not_match(wordfree: Wordfree)
     assert "auroc_zeroshot" not in set(ended.table.loc[ended.table["view"] == CHOSEN, "number"])
 
 
+def test_job_reads_nothing_when_a_retrained_scores_file_changed(wordfree: Wordfree) -> None:
+    path = wordfree.retrained("cpg", 1, 2) / "scores.parquet"
+    table = pd.read_parquet(path)
+    table.loc[0, "z"] = table.loc[0, "z"] + 1.0
+    table.to_parquet(path, index=False)
+    ended = run_job(wordfree, BUILD, "1,2")
+    assert ended.ended == "done", ended.out + ended.err
+    reasons = ended.info["results"]["reasons"]
+    assert set(reasons) == {"cpgw_r1_f2"}
+    assert "does not match its SHA-256" in reasons["cpgw_r1_f2"]
+
+
+def edit_record(path: Path, change: Callable[[dict[str, Any]], None]) -> None:
+    record = json.loads(path.read_text("utf-8"))
+    change(record)
+    fakes.write_json(path, record)
+
+
+def test_job_reads_nothing_from_a_record_on_w_that_does_not_hold(wordfree: Wordfree) -> None:
+    other_run = Path(fakes.run_name("b1", 2, 3)).name
+    edit_record(
+        wordfree.scores / f"{other_run}.json",
+        lambda record: record.update(run=fakes.run_name("b1", 2, 4)),
+    )
+    wide = Path(fakes.run_name("cpg", 1, 5)).name
+    edit_record(  # above the settings' 0.001, which the job reads itself
+        wordfree.scores / f"{wide}.json",
+        lambda record: record["x0_check"].update(largest_gap=0.002),
+    )
+    silent = Path(fakes.run_name("b0", 2, 1)).name
+    edit_record(wordfree.scores / f"{silent}.json", lambda record: record.pop("status"))
+    edit_record(wordfree.scores / "zeroshot.json", lambda record: record.pop("exploratory"))
+    ended = run_job(wordfree, BUILD, "1,2")
+    assert ended.ended == "done", ended.out + ended.err
+    reasons = ended.info["results"]["reasons"]
+    assert set(reasons) == {other_run, wide, silent, "zeroshot"}
+    assert f"names another run than {fakes.run_name('b1', 2, 3)}" in reasons[other_run]
+    assert "gap above 0.001" in reasons[wide]
+    assert "it says None, not 'done'" in reasons[silent]
+    assert "it belongs to another launch, or names none" in reasons["zeroshot"]
+    assert ended.info["outcome"].startswith("not read: 4 problems with")
+
+
 def test_job_counts_the_run_that_started_first(wordfree: Wordfree) -> None:
     first = run_job(wordfree, BUILD, "1,2", job="4102")
     sessions = wordfree.base.fold_sessions(1, 1)
@@ -799,6 +1038,19 @@ def test_job_refuses_without_a_chosen_version(wordfree: Wordfree) -> None:
     assert ended.ended == "failed"
     assert "FAILED: StepError" in ended.out
     assert "step 3 does not run" in ended.out
+    assert not ended.folder.exists()
+
+
+def test_job_refuses_an_incomplete_verdict(wordfree: Wordfree) -> None:
+    """Only verdict.json is a verdict: one that found an input missing wrote another file."""
+    folder = wordfree.root / "derived" / "wordfree" / f"verdict-{BUILD}"
+    verdict = json.loads((folder / "verdict.json").read_text("utf-8"))
+    (folder / "verdict.json").unlink()
+    incomplete = {**verdict, "chosen": None, "outcome": "incomplete: the word check failed"}
+    fakes.write_json(folder / "incomplete-4050.json", incomplete)
+    ended = run_job(wordfree, BUILD, "1,2")
+    assert ended.ended == "failed"
+    assert f"no verdict of launch {BUILD}: step 2 has not finished" in ended.out
     assert not ended.folder.exists()
 
 

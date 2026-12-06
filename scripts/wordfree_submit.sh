@@ -4,28 +4,35 @@
 # configs/wordfree/wordfree.yaml.
 #
 # Run it on an OMNI login node, from the test's own clone (~/lbw-wordfree; the rules page,
-# section "How it runs", gives the command to run from the Mac):
+# section "How it runs", gives the commands to run from the Mac):
 #   bash scripts/wordfree_submit.sh checks
 #     Steps 1 and 2: the clips of every version (CPU); once they are built, the word check of
 #     all versions (GPU) and the voice model on each version (CPU, one job each); once those
 #     have ended, the verdict (CPU), which chooses one version or none.
 #   bash scripts/wordfree_submit.sh train [--round1-only] [--launch <build job>]
 #     Step 3, only if the verdict chose a version W: W's encoder cache, then its check, then
-#     the scoring on W (GPU array: the untrained model and the pilot's kept runs) and B1 and
-#     CPG retrained with W in x2's place (GPU array, at most 10 tasks at a time), then the
-#     analysis. --round1-only retrains and reads round 1 only.
+#     the scoring on W (GPU array: the untrained model and the pilot's kept runs), then, once
+#     the scoring has ended, B1 and CPG retrained with W in x2's place (GPU array, at most 10
+#     tasks at a time, so that the test never holds more than 10 GPUs), then the analysis.
+#     --round1-only retrains and reads round 1 only.
 #   bash scripts/wordfree_submit.sh status [--launch <build job>]
-#     The launch's jobs (sacct), the outcome lines of the verdict and of the analysis, and the
-#     word-free jobs still waiting or running.
+#     The launch's jobs (sacct), the outcome lines of the verdict and of the newest analysis,
+#     the commands that complete a step by hand after a job failed (the rules page, section
+#     "If a job fails"), and the word-free jobs still waiting or running.
 #   --dry-run, with any command, runs every check and prints each submission with fake job
-#   IDs; it submits nothing and writes no record.
+#   IDs; it submits nothing, writes no record and leaves the checkout as it is.
 #
 # The build job's ID names the whole test: the launch. The script records each launch in
 # $LBW_WORKSPACE/derived/wordfree/launch-<launch>.json (steps 1 and 2) and
 # train-launch-<launch>.json (step 3); without --launch, train and status take the newest
 # launch, the highest ID. Before it submits anything it refuses a checkout off the test's
-# branch, with uncommitted changes or not at origin's commit of the branch; a workspace with
-# less than 2 days left; and any word-free job (lbw-wf-*) of the user still waiting or running.
+# branch or with uncommitted changes; a second run of itself (it holds the lock folder
+# derived/wordfree/.launcher.lock while it runs); and any word-free job (lbw-wf-*) of the
+# user still waiting or running. Only then does it bring the checkout to origin's commit of
+# the branch (fast-forward only) and start again, once, from the updated file; then it
+# refuses a workspace with less than 2 days left. A job refuses to start if its checkout moved
+# after it was submitted, so never git pull in this checkout while a word-free job waits or
+# runs.
 # It submits through scripts/slurm/submit.sh; if a submission fails, it cancels the jobs it
 # submitted before. A job that waits for another to succeed is cancelled by Slurm if that one
 # fails (--kill-on-invalid-dep=yes), so the verdict and the analysis, which wait for their
@@ -60,57 +67,64 @@ command_name=""
 dry_run=0
 round1_only=0
 launch=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --dry-run) dry_run=1 ;;
-    --round1-only) round1_only=1 ;;
-    --launch)
-      [ $# -ge 2 ] || usage_error "--launch needs the build job's ID"
-      launch="$2"
-      shift
-      ;;
-    --launch=*) launch="${1#--launch=}" ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    checks | train | status)
-      [ -z "$command_name" ] || usage_error "give one command, not $command_name and $1"
-      command_name="$1"
-      ;;
-    *) usage_error "unknown argument: $1" ;;
-  esac
-  shift
-done
-[ -n "$command_name" ] || usage_error "give a command: checks, train or status"
-if [ "$round1_only" -eq 1 ] && [ "$command_name" != train ]; then
-  usage_error "--round1-only belongs to train"
-fi
-if [ -n "$launch" ] && [ "$command_name" = checks ]; then
-  usage_error "--launch belongs to train and status; checks starts a new launch"
-fi
-if [ -n "$launch" ] && ! [[ "$launch" =~ ^[0-9]+$ ]]; then
-  usage_error "--launch takes the build job's Slurm ID (digits only), not '$launch'"
-fi
+original_args=() # as given, for the run that starts again from the updated checkout
+
+parse_args() {
+  original_args=("$@")
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1 ;;
+      --round1-only) round1_only=1 ;;
+      --launch)
+        [ $# -ge 2 ] || usage_error "--launch needs the build job's ID"
+        launch="$2"
+        shift
+        ;;
+      --launch=*) launch="${1#--launch=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      checks | train | status)
+        [ -z "$command_name" ] || usage_error "give one command, not $command_name and $1"
+        command_name="$1"
+        ;;
+      *) usage_error "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$command_name" ] || usage_error "give a command: checks, train or status"
+  if [ "$round1_only" -eq 1 ] && [ "$command_name" != train ]; then
+    usage_error "--round1-only belongs to train"
+  fi
+  if [ -n "$launch" ] && [ "$command_name" = checks ]; then
+    usage_error "--launch belongs to train and status; checks starts a new launch"
+  fi
+  if [ -n "$launch" ] && ! [[ "$launch" =~ ^[0-9]+$ ]]; then
+    usage_error "--launch takes the build job's Slurm ID (digits only), not '$launch'"
+  fi
+}
 
 # The clone, the workspace and Python -------------------------------------------------------
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$here"
-root="$(git rev-parse --show-toplevel)" || refuse "$here is not inside a git clone"
-cd "$root"
+setup() {
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  cd "$here"
+  root="$(git rev-parse --show-toplevel)" || refuse "$here is not inside a git clone"
+  cd "$root"
 
-if [ -z "${LBW_WORKSPACE:-}" ] && command -v ws_find > /dev/null 2>&1; then
-  LBW_WORKSPACE="$(ws_find cpg-thesis 2> /dev/null || true)"
-fi
-[ -n "${LBW_WORKSPACE:-}" ] || refuse "LBW_WORKSPACE is not set and ws_find cpg-thesis names no workspace"
-[ -d "$LBW_WORKSPACE" ] || refuse "LBW_WORKSPACE is not a folder: $LBW_WORKSPACE"
-export LBW_WORKSPACE
-workspace="$LBW_WORKSPACE"
-records="$workspace/derived/wordfree"
-python="${UV_PROJECT_ENVIRONMENT:-$LBW_WORKSPACE/env/venv}/bin/python"
-[ -x "$python" ] || refuse "no Python at $python: build the environment (bash scripts/setup_omni_env.sh)"
-user="${USER:-$(id -un)}"
+  if [ -z "${LBW_WORKSPACE:-}" ] && command -v ws_find > /dev/null 2>&1; then
+    LBW_WORKSPACE="$(ws_find cpg-thesis 2> /dev/null || true)"
+  fi
+  [ -n "${LBW_WORKSPACE:-}" ] || refuse "LBW_WORKSPACE is not set and ws_find cpg-thesis names no workspace"
+  [ -d "$LBW_WORKSPACE" ] || refuse "LBW_WORKSPACE is not a folder: $LBW_WORKSPACE"
+  export LBW_WORKSPACE
+  workspace="$LBW_WORKSPACE"
+  records="$workspace/derived/wordfree"
+  python="${UV_PROJECT_ENVIRONMENT:-$LBW_WORKSPACE/env/venv}/bin/python"
+  [ -x "$python" ] || refuse "no Python at $python: build the environment (bash scripts/setup_omni_env.sh)"
+  user="${USER:-$(id -un)}"
+}
 
 # Small reads and writes in Python, from the clone's root: py <task> [arguments]. It imports
 # scripts/wordfree_common.py, which puts this clone's src/ first on sys.path, and writes no
@@ -118,6 +132,7 @@ user="${USER:-$(id -un)}"
 py() {
   "$python" -I -B - "$@" << 'PYTHON'
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -129,28 +144,44 @@ from listening_beyond_words.runinfo import utc_now
 from listening_beyond_words.settings import get_workspace
 
 WORKSPACE_ID = "cpg-thesis"
+SUBMIT = "scripts/slurm/submit.sh"
+IF_A_JOB_FAILS = 'docs/wordfree_test.md, section "If a job fails"'
 
 
-def remaining_hours(text):
-    """Whole hours left on the workspace cpg-thesis as ws_list prints them, or "unknown"."""
-    inside = False
+def remaining_hours(text, workspace):
+    """The whole hours left on this workspace and its ID, as ws_list prints them, or "unknown".
+
+    The block read is the one whose workspace directory is this workspace, else the one of
+    the ID cpg-thesis. Days, hours and minutes are read; minutes alone are 0 hours.
+    """
+    blocks = []
     for line in text.splitlines():
         found = re.match(r"\s*id\s*:\s*(\S+)\s*$", line, re.IGNORECASE)
         if found:
-            inside = found.group(1) == WORKSPACE_ID
+            blocks.append({"id": found.group(1)})
             continue
-        key, _, value = line.partition(":")
-        if inside and key.strip().lower() == "remaining time":
-            value = value.strip().lower()
-            if "expired" in value:
-                return "0"
-            days = re.search(r"(\d+)\s*days?\b", value)
-            hours = re.search(r"(\d+)\s*hours?\b", value)
-            if days is None and hours is None:
-                return "unknown"
-            whole_days = int(days.group(1)) if days else 0
-            return str(24 * whole_days + (int(hours.group(1)) if hours else 0))
-    return "unknown"
+        key, sep, value = line.partition(":")
+        if blocks and sep:
+            blocks[-1].setdefault(key.strip().lower(), value.strip())
+    here = os.path.realpath(workspace)
+    ours = [
+        block
+        for block in blocks
+        if block.get("workspace directory")
+        and os.path.realpath(block["workspace directory"]) == here
+    ] or [block for block in blocks if block["id"] == WORKSPACE_ID]
+    if not ours or "remaining time" not in ours[0]:
+        return "unknown"
+    value = ours[0]["remaining time"].lower()
+    if "expired" in value:
+        return f"0 {ours[0]['id']}"
+    days = re.search(r"(\d+)\s*days?\b", value)
+    hours = re.search(r"(\d+)\s*hours?\b", value)
+    minutes = re.search(r"(\d+)\s*min", value)
+    if days is None and hours is None and minutes is None:
+        return "unknown"
+    whole = 24 * (int(days.group(1)) if days else 0) + (int(hours.group(1)) if hours else 0)
+    return f"{whole} {ours[0]['id']}"
 
 
 def launches():
@@ -164,11 +195,24 @@ def launches():
 
 
 def read_json(path):
-    """A JSON file's content, or None if it is missing or unreadable."""
+    """A JSON object from a file, or None if the file is missing, unreadable or no object."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        content = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return content if isinstance(content, dict) else None
+
+
+def numbered(folder, pattern):
+    """The entries of a folder whose name matches pattern, a regex whose one group is a job
+    ID, as (job ID, path): the lowest first, the newest job last."""
+    found = []
+    if folder.is_dir():
+        for path in folder.iterdir():
+            match = re.fullmatch(pattern, path.name)
+            if match:
+                found.append((int(match.group(1)), path))
+    return sorted(found)
 
 
 def analysis_outcome(info):
@@ -210,19 +254,77 @@ def job_ids(launch):
     return ids
 
 
-def outcome_lines(launch):
-    """The verdict's and the analysis's state and outcome lines."""
-    workspace = get_workspace()
-    folder = workspace.derived / wc.FOLDER
-    lines = []
-    verdict = read_json(wc.verdict_dir(workspace, launch) / "verdict.json")
-    if verdict is None:
-        lines.append("Verdict (step 2): not written yet")
-    else:
-        lines.append(
+def verdict_lines(launch, record):
+    """The verdict's line: verdict.json, else the newest incomplete verdict (a later verdict
+    job of the launch may still write verdict.json), then how to complete step 2 by hand."""
+    folder = wc.verdict_dir(get_workspace(), launch)
+    verdict = read_json(folder / "verdict.json")
+    if verdict is not None:
+        line = (
             f"Verdict (step 2): {verdict.get('status')}; chosen: {verdict.get('chosen') or 'none'};"
             f" outcome: {verdict.get('outcome')}"
         )
+        return [line], verdict
+    incomplete = numbered(folder, r"incomplete-(\d+)\.json")
+    if not incomplete:
+        return ["Verdict (step 2): not written yet"], None
+    job, path = incomplete[-1]
+    outcome = (read_json(path) or {}).get("outcome")
+    jobs = record.get("jobs") or {}
+    word = jobs.get("wordcheck") or "<word-check job>"
+    names = record.get("versions") or wc.load_settings().names
+    voice = " ".join(str(jobs.get(f"voice-{name}") or f"<voice job of {name}>") for name in names)
+    return [
+        f"Verdict (step 2): incomplete, verdict job {job} ({path.name}); outcome: {outcome}",
+        f"  To complete step 2 ({IF_A_JOB_FAILS}):",
+        "  from ~/lbw-wordfree, submit each failed job again, then a new verdict job with the new",
+        "  IDs in place of the failed ones:",
+        f"    {SUBMIT} wordfree_wordcheck {launch}",
+        f"    {SUBMIT} wordfree_voice {launch} <version>",
+        f"    {SUBMIT} --dependency=afterany:<new IDs, joined by :> wordfree_verdict {launch}"
+        f" {word} {voice}",
+    ], None
+
+
+def analysis_lines(launch, step3):
+    """The newest analysis of the launch (its run.json names the launch) and the earlier ones;
+    if the newest read nothing or failed, how to complete step 3 by hand."""
+    folder = get_workspace().derived / wc.FOLDER
+    found = []
+    for job, path in numbered(folder, r"analysis-(\d+)"):
+        info = read_json(path / "run.json")
+        if info is not None and str(info.get("launch")) == launch:
+            found.append((job, info))
+    if not found:
+        job = (step3.get("jobs") or {}).get("analyse")
+        return [f"Analysis (step 3, job {job}): no run.json yet"]
+    job, info = found[-1]
+    outcome = analysis_outcome(info)
+    lines = [f"Analysis (step 3, job {job}): {info.get('status')}; outcome: {outcome}"]
+    if len(found) > 1:
+        earlier = ", ".join(str(number) for number, _ in found[:-1])
+        lines.append(f"  earlier analyses of launch {launch}: {earlier}")
+    if info.get("status") == "failed" or str(outcome).startswith("not read"):
+        jobs = step3.get("jobs") or {}
+        rounds = step3.get("rounds")
+        task = f"{launch} {jobs.get('cache')} {jobs.get('verify')} {rounds}"
+        lines += [
+            f"  To complete step 3 ({IF_A_JOB_FAILS}):",
+            "  from ~/lbw-wordfree, submit each failed task again (sacct's JobID <array>_<task>),",
+            "  then a new analysis job that waits for it (if the cache of W or its check failed,",
+            "  the page gives the whole chain):",
+            f"    {SUBMIT} --array=<task> wordfree_score {task}",
+            f"    {SUBMIT} --array=<task> wordfree_train {task}",
+            f"    {SUBMIT} --dependency=afterany:<new IDs, joined by :> wordfree_analyse"
+            f" {launch} {rounds}",
+        ]
+    return lines
+
+
+def outcome_lines(launch):
+    """The verdict's and the newest analysis's state and outcome lines."""
+    folder = get_workspace().derived / wc.FOLDER
+    lines, verdict = verdict_lines(launch, read_json(folder / f"launch-{launch}.json") or {})
     step3 = read_json(folder / f"train-launch-{launch}.json")
     if step3 is None:
         if verdict is not None and verdict.get("chosen"):
@@ -230,15 +332,7 @@ def outcome_lines(launch):
         else:
             lines.append("Step 3: not submitted")
         return lines
-    job = (step3.get("jobs") or {}).get("analyse")
-    info = read_json(folder / f"analysis-{job}" / "run.json")
-    if info is None:
-        lines.append(f"Analysis (step 3, job {job}): no run.json yet")
-    else:
-        lines.append(
-            f"Analysis (step 3, job {job}): {info.get('status')}; outcome: {analysis_outcome(info)}"
-        )
-    return lines
+    return lines + analysis_lines(launch, step3)
 
 
 def main(task, args):
@@ -246,7 +340,7 @@ def main(task, args):
         settings = wc.load_settings()
         print(settings.branch, *settings.names)
     elif task == "hours":
-        print(remaining_hours(args[0]))
+        print(remaining_hours(args[0], args[1]))
     elif task == "newest":
         found = launches()
         print(found[-1] if found else "")
@@ -277,6 +371,7 @@ PYTHON
 branch=""
 versions=()
 head=""
+lock="" # the lock folder that this run holds, removed when it ends
 
 read_settings() {
   local text="" names=""
@@ -287,19 +382,59 @@ read_settings() {
 }
 
 check_checkout() {
-  local current="" remote=""
+  local current=""
   current="$(git rev-parse --abbrev-ref HEAD)"
   [ "$current" = "$branch" ] || refuse "the checkout is on $current, not on the test's branch $branch (git checkout $branch)"
-  [ -z "$(git status --porcelain)" ] || refuse "the checkout has uncommitted changes; commit them on the Mac, push, and pull here"
+  [ -z "$(git status --porcelain)" ] || refuse "the checkout has uncommitted changes; commit them on the Mac and push"
+}
+
+# One run of this script at a time, from the job guard to the end: two runs that both passed
+# the guard would both submit. The lock is a folder (mkdir either makes it or fails) that names
+# its holder, host and process; the run that updated the checkout and started again from the
+# updated file (exec keeps both) still holds it.
+take_lock() {
+  local folder="$records/.launcher.lock" holder="${HOSTNAME:-$(hostname)}:$$" found=""
+  mkdir -p "$records" || refuse "cannot create $records"
+  if mkdir "$folder" 2> /dev/null; then
+    lock="$folder"
+    printf '%s\n' "$holder" > "$folder/holder"
+    return 0
+  fi
+  found="$(cat "$folder/holder" 2> /dev/null || true)"
+  if [ -n "${LBW_WF_UPDATED_TO:-}" ] && [ "$found" = "$holder" ]; then
+    lock="$folder" # taken by this run before it updated the checkout and started again
+    return 0
+  fi
+  refuse "another run of this script holds the lock $folder (${found:-holder unknown}): wait until it has ended; if none runs any more, remove the folder (rm -r $folder)"
+}
+
+# Bring the checkout to origin's commit of the branch, only now that no word-free job waits or
+# runs (common.sh stops a job whose checkout moved after submission), then start again, once,
+# from the updated file.
+update_checkout() {
+  local remote=""
   git fetch -q origin "$branch" || refuse "git fetch origin $branch failed: cannot check that this checkout is the pushed one"
   head="$(git rev-parse HEAD)"
   remote="$(git rev-parse -q --verify "refs/remotes/origin/$branch^{commit}" || git rev-parse -q --verify "FETCH_HEAD^{commit}")" ||
     refuse "git fetch origin $branch gave no commit to compare this checkout with"
-  [ "$head" = "$remote" ] || refuse "the checkout (${head:0:12}) is not at origin/$branch (${remote:0:12}): git pull first"
+  [ "$head" != "$remote" ] || return 0
+  git merge-base --is-ancestor HEAD "$remote" ||
+    refuse "the checkout (${head:0:12}) has commits that origin/$branch (${remote:0:12}) lacks: code reaches OMNI only through git"
+  if [ "$dry_run" -eq 1 ]; then
+    warn "the checkout (${head:0:12}) is behind origin/$branch (${remote:0:12}): a real run updates it first; this dry run shows the current files"
+    return 0
+  fi
+  [ -z "${LBW_WF_UPDATED_TO:-}" ] ||
+    refuse "origin/$branch moved again (to ${remote:0:12}) after this launch updated the checkout to ${LBW_WF_UPDATED_TO:0:12}: run the command again"
+  git merge -q --ff-only "$remote" || refuse "the fast-forward to ${remote:0:12} failed; the checkout is at $(git rev-parse --short=12 HEAD)"
+  [ -f "$root/scripts/wordfree_submit.sh" ] || refuse "origin/$branch has no scripts/wordfree_submit.sh"
+  say "Updated this checkout from ${head:0:12} to ${remote:0:12} (origin/$branch); running the updated launcher."
+  export LBW_WF_UPDATED_TO="$remote"
+  exec bash "$root/scripts/wordfree_submit.sh" ${original_args[@]+"${original_args[@]}"}
 }
 
 check_workspace_time() {
-  local text="" hours=""
+  local text="" found="" hours="" id=""
   if ! command -v ws_list > /dev/null 2>&1; then
     warn "ws_list is not available: check the workspace's remaining time yourself"
     return 0
@@ -308,13 +443,14 @@ check_workspace_time() {
     warn "ws_list failed: check the workspace's remaining time yourself (ws_list)"
     return 0
   fi
-  hours="$(py hours "$text")" || exit 1
-  if [ "$hours" = unknown ]; then
-    warn "could not read the remaining time of the workspace cpg-thesis from ws_list: check it yourself"
+  found="$(py hours "$text" "$workspace")" || exit 1
+  if [ "$found" = unknown ]; then
+    warn "could not read the remaining time of the workspace $workspace from ws_list: check it yourself"
     return 0
   fi
+  read -r hours id <<< "$found"
   if [ "$hours" -lt 48 ]; then
-    refuse "the workspace cpg-thesis has less than 2 days left ($hours hours): extend it: ws_extend cpg-thesis 30"
+    refuse "the workspace $id has less than 2 days left ($hours hours): extend it: ws_extend $id 30"
   fi
 }
 
@@ -332,15 +468,21 @@ finished=0
 fake=0
 job_id=""
 
-cancel_on_failure() {
+# At the end of the run: cancel the jobs that it submitted if it failed before its record was
+# written, and give the lock back.
+end_run() {
   local status=$?
   if [ "$status" -ne 0 ] && [ "$finished" -eq 0 ] && [ "${#submitted[@]}" -gt 0 ]; then
     printf 'wordfree_submit.sh: cancelling the jobs already submitted: %s\n' "${submitted[*]}" >&2
     scancel "${submitted[@]}" || printf 'wordfree_submit.sh: scancel failed; cancel them yourself: scancel %s\n' "${submitted[*]}" >&2
   fi
+  if [ -n "$lock" ]; then
+    rm -f "$lock/holder" && rmdir "$lock" ||
+      printf 'wordfree_submit.sh: could not remove the lock %s; remove it yourself (rm -r %s)\n' "$lock" "$lock" >&2
+  fi
   return "$status"
 }
-trap cancel_on_failure EXIT
+trap end_run EXIT
 trap 'exit 130' INT TERM
 
 # submit <short name> [sbatch options ...] -- <job> [job arguments ...]
@@ -373,7 +515,7 @@ submit() {
 
 log_of() { # log_of <job name> <job ID> [array]
   if [ -n "${3:-}" ]; then
-    printf '%s' "$workspace/logs/slurm/$1-<task job ID>.log, one per task (sacct -j $2 lists them)"
+    printf '%s' "$workspace/logs/slurm/$1-<JobIDRaw>.log, one per task (status lists each task's JobIDRaw)"
   else
     printf '%s' "$workspace/logs/slurm/$1-$2.log"
   fi
@@ -386,8 +528,8 @@ row() { # row <job ID> <short name> [array]
 }
 
 keep_checkout_note() {
-  say "Leave this checkout as it is (no git pull) until the last job has started: a job refuses"
-  say "to start if the checkout moved after it was submitted."
+  say "Never git pull in this checkout while a word-free job waits or runs: a job refuses to start"
+  say "if the checkout moved after it was submitted; this script updates it only when none does."
 }
 
 # The commands -------------------------------------------------------------------------------
@@ -443,13 +585,14 @@ run_checks() {
   if [ "$dry_run" -eq 0 ]; then
     say "Record: $records/launch-$build.json"
   fi
-  say "Expected: the verdict about 2.5 hours after the jobs start (the voice model takes about 2.2"
-  say "hours); the word check takes about 1.3 GPU-hours."
+  say "Expected: the verdict about 2.5 hours after the jobs start; the voice model takes about 2.2"
+  say "hours on each version, the word check about 1.3 GPU-hours (up to about 5 if Whisper loops"
+  say "on the new clips; the verdict then waits for it); about 110 CPU core-hours in all."
   keep_checkout_note
   say "Next: bash scripts/wordfree_submit.sh status"
   say "  then, once the verdict has chosen a version: bash scripts/wordfree_submit.sh train"
   say "  (or train --round1-only to retrain round 1 only); from the Mac:"
-  say "  ssh omni 'bash -lc \"cd ~/lbw-wordfree && git pull -q --ff-only && bash scripts/wordfree_submit.sh train\"'"
+  say "  ssh omni 'bash -lc \"bash ~/lbw-wordfree/scripts/wordfree_submit.sh train\"'"
 }
 
 run_train() {
@@ -465,9 +608,9 @@ run_train() {
   record="$records/train-launch-$launch.json"
   [ ! -e "$record" ] || refuse "step 3 of launch $launch was submitted already ($record)"
   if [ "$round1_only" -eq 1 ]; then
-    rounds=1 score_array=0-3 train_array=0-9%10 runs=10 estimate=13
+    rounds=1 score_array=0-3 train_array=0-9%10 runs=10 estimate=13.5
   else
-    rounds=1,2 score_array=0-6 train_array=0-19%10 runs=20 estimate=25.5
+    rounds=1,2 score_array=0-6 train_array=0-19%10 runs=20 estimate=26
   fi
   say "Word-free test, step 3 of launch $launch: the verdict chose $chosen ($outcome)"
   say "Rounds $rounds; commit ${head:0:12} of $branch"
@@ -478,7 +621,9 @@ run_train() {
   verify="$job_id"
   submit score "--array=$score_array" "--dependency=afterok:$verify" --kill-on-invalid-dep=yes -- wordfree_score "$launch" "$cache" "$verify" "$rounds"
   score="$job_id"
-  submit train "--array=$train_array" "--dependency=afterok:$verify" --kill-on-invalid-dep=yes -- wordfree_train "$launch" "$cache" "$verify" "$rounds"
+  # The training waits for the scoring to end in any state: the test never holds more than 10
+  # GPUs, and a fault of the scoring never stops the training.
+  submit train "--array=$train_array" "--dependency=afterok:$verify,afterany:$score" --kill-on-invalid-dep=yes -- wordfree_train "$launch" "$cache" "$verify" "$rounds"
   train="$job_id"
   submit analyse "--dependency=afterany:$score:$train" -- wordfree_analyse "$launch" "$rounds"
   analyse="$job_id"
@@ -508,11 +653,12 @@ run_train() {
     say "Record: $record"
   fi
   if [ "$round1_only" -eq 1 ]; then
-    say "GPU-hours: about $estimate with round 1 only (about 25.5 with both rounds)."
+    say "GPU-hours: about $estimate with round 1 only (about 26 with both rounds)."
   else
-    say "GPU-hours: about $estimate with both rounds ($runs training runs at about 1.15 each, the"
-    say "cache and its check about 0.6, the scoring about 1.9)."
+    say "GPU-hours: about $estimate with both rounds ($runs training runs at about 1.15 each, about 23;"
+    say "the cache and its check about 0.6; the scoring about 2.5)."
   fi
+  say "The scoring runs first, then the training, at most 10 runs at a time: at most 10 GPUs at once."
   say "The pilot's budget is about 100 GPU-hours, of which 67.11 were used before this test."
   keep_checkout_note
   say "Next: bash scripts/wordfree_submit.sh status"
@@ -527,7 +673,8 @@ run_status() {
   ids="$(py ids "$launch")" || exit 1
   say "Word-free test, launch $launch"
   if [ -n "$ids" ]; then
-    sacct -j "$ids" -X --format=JobID,JobName%24,State,Elapsed || warn "sacct failed: the jobs' states are unknown"
+    sacct -j "$ids" -X --format=JobID,JobIDRaw,JobName%24,State,Elapsed || warn "sacct failed: the jobs' states are unknown"
+    say "Logs: $workspace/logs/slurm/<JobName>-<JobIDRaw>.log (each array task has its own JobIDRaw)"
   else
     say "  no record of launch $launch in $records"
   fi
@@ -545,19 +692,30 @@ run_status() {
   fi
 }
 
-case "$command_name" in
-  checks | train)
-    read_settings
-    check_checkout
-    check_workspace_time
-    check_no_word_free_jobs
-    if [ "$command_name" = checks ]; then
-      run_checks
-    else
-      run_train
-    fi
-    ;;
-  status)
-    run_status
-    ;;
-esac
+# The whole run is in functions and the last line calls them, so bash has read the file to its
+# end before the update can replace it.
+main() {
+  parse_args "$@"
+  setup
+  case "$command_name" in
+    checks | train)
+      read_settings
+      check_checkout
+      [ "$dry_run" -eq 1 ] || take_lock
+      check_no_word_free_jobs
+      update_checkout
+      unset LBW_WF_UPDATED_TO
+      check_workspace_time
+      if [ "$command_name" = checks ]; then
+        run_checks
+      else
+        run_train
+      fi
+      ;;
+    status)
+      run_status
+      ;;
+  esac
+}
+
+main "$@"; exit

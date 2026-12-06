@@ -11,10 +11,13 @@
 # that the numeric settings match the caches' record; 48G holds the scoring model built on the
 # CPU.
 #
-# Submitted by scripts/wordfree_submit.sh train, once the cache's check has passed, as
+# Submitted by scripts/wordfree_submit.sh train, once the cache's check has passed and the
+# scoring array has ended (so that the test never holds more than 10 GPUs), as
 #   scripts/slurm/submit.sh --job-name=lbw-wf-train --array=0-19%10 \
-#     --dependency=afterok:<verify job> wordfree_train <build job> <cache job> <verify job> 1,2
-# (--array=0-9%10 and 1 for round 1 only).
+#     --dependency=afterok:<verify job>,afterany:<score array> --kill-on-invalid-dep=yes \
+#     wordfree_train <build job> <cache job> <verify job> 1,2
+# (--array=0-9%10 and 1 for round 1 only). A failed task goes again alone, with
+# --array=<task> and the same arguments (docs/wordfree_test.md, "If a job fails").
 #
 #SBATCH --job-name=lbw-wf-train
 #SBATCH --partition=gpu
